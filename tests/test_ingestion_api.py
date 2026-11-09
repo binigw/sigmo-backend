@@ -60,6 +60,7 @@ import httpx
 
 from backend import main as sigmo_main
 from backend.api import auth
+from backend.api import invitations as invitations_api
 from backend.analysis.rul import HealthIndexHistory, HealthIndexSample
 from backend.config import DSP
 from backend.db.repository import SigmoRepository
@@ -310,9 +311,9 @@ class CaptureRepository(SigmoRepository):
         # four_signal_confirmed generated column.
         self.fault_rows: list[dict] = []
         self._fault_seq = 0
-        # Alert dismissals (live alert hygiene): mirrors the
-        # alert_dismissals wire in memory.
+        # Alert current state + append-only actor audit emulation.
         self.alert_dismissal_rows: list[dict] = []
+        self.alert_action_audit_rows: list[dict] = []
 
     async def fetch_alert_dismissals(self) -> list[dict]:
         if self.outage:
@@ -338,6 +339,46 @@ class CaptureRepository(SigmoRepository):
                         "dismissed_by": dismissed_by,
                     }
                 )
+
+    async def dismiss_alerts_audited(
+        self, pairs, *, actor_user_id, actor_role, actor_email, request_id
+    ) -> int:
+        await self.upsert_alert_dismissals(pairs, actor_user_id)
+        now = datetime.now(timezone.utc)
+        for mid, key in pairs:
+            self.alert_action_audit_rows.append({
+                "alert_id": f"{mid}:{key}", "motor_id": mid,
+                "alert_key": key, "action": "dismiss",
+                "actor_user_id": actor_user_id, "actor_role": actor_role,
+                "actor_email": actor_email, "acted_at": now,
+                "request_id": request_id, "outcome": "dismissed",
+            })
+        return len(pairs)
+
+    async def restore_alerts_audited(
+        self, pairs, *, actor_user_id, actor_role, actor_email, request_id
+    ) -> int:
+        if self.outage:
+            raise ConnectionError("simulated Supabase outage")
+        restored = 0
+        now = datetime.now(timezone.utc)
+        for mid, key in pairs:
+            before = len(self.alert_dismissal_rows)
+            self.alert_dismissal_rows = [
+                r for r in self.alert_dismissal_rows
+                if not (r["motor_id"] == mid and r["alert_key"] == key)
+            ]
+            changed = before != len(self.alert_dismissal_rows)
+            restored += int(changed)
+            self.alert_action_audit_rows.append({
+                "alert_id": f"{mid}:{key}", "motor_id": mid,
+                "alert_key": key, "action": "restore",
+                "actor_user_id": actor_user_id, "actor_role": actor_role,
+                "actor_email": actor_email, "acted_at": now,
+                "request_id": request_id,
+                "outcome": "restored" if changed else "already_visible",
+            })
+        return restored
 
     async def delete_alert_dismissals(self, pairs) -> int:
         if self.outage:
@@ -445,12 +486,17 @@ class CaptureRepository(SigmoRepository):
         predicted_class: str | None = None,
         model_confidence: float | None = None,
         model_version: str | None = None,
+        cadence_status: str | None = None,
     ) -> bool:
-        # Re-run the REAL validation + cadence logic from the parent class
+        # Re-run the REAL validation + cadence logic from the parent class,
+        # including the classifier-driven cadence escalation contract.
         if status not in ("HEALTHY", "ANOMALY", "INRUSH_SUPPRESSED"):
             raise ValueError(f"Invalid telemetry status: {status!r}")
         now = recorded_at or datetime.now(timezone.utc)
-        if not bypass_cadence and not self._due_for_logging(motor_id, status, now):
+        effective = cadence_status or status
+        if not bypass_cadence and not self._due_for_logging(
+            motor_id, effective, now
+        ):
             return False
         if self.outage:
             raise ConnectionError("simulated Supabase outage")
@@ -555,10 +601,40 @@ async def send_window(
 TEST_DEVICE_KEY = "test-device-key-000"
 TEST_DASHBOARD_KEY = "test-dashboard-key-000"
 TEST_ADMIN_KEY = "test-admin-key-000"
-DASH_HEADERS = {"X-API-Key": TEST_DASHBOARD_KEY}
+TEST_ADMIN_TOKEN = "test-admin-bearer"
+TEST_TECH_TOKEN = "test-technician-bearer"
+DASH_HEADERS = {"Authorization": f"Bearer {TEST_TECH_TOKEN}"}
+ADMIN_USER_HEADERS = {"Authorization": f"Bearer {TEST_ADMIN_TOKEN}"}
+ADMIN_PROXY_HEADERS = {
+    "X-API-Key": TEST_ADMIN_KEY,
+    "Authorization": f"Bearer {TEST_ADMIN_TOKEN}",
+}
+
+
+async def _test_introspect(token: str) -> dict:
+    if token == TEST_ADMIN_TOKEN:
+        return {"id": "00000000-0000-4000-8000-000000000001", "email": "admin@example.invalid"}
+    if token == TEST_TECH_TOKEN:
+        return {"id": "00000000-0000-4000-8000-000000000002", "email": "tech@example.invalid"}
+    raise invitations_api.InvalidSession("invalid test session")
+
+
+async def _test_role(user_id: str) -> str | None:
+    if user_id.endswith("0001"):
+        return "admin"
+    if user_id.endswith("0002"):
+        return "technician"
+    return None
+
+
+def configure_test_user_auth() -> None:
+    invitations_api.ensure_configured = lambda: None
+    invitations_api.introspect_token = _test_introspect
+    auth.configure_role_resolver(_test_role)
 
 
 async def run() -> None:
+    configure_test_user_auth()
     repo = CaptureRepository()
     sigmo_main.service._repo = repo  # inject capture layer into real service
     # Commissioning precedes telemetry (Section 11 Cold Start): every
@@ -825,16 +901,21 @@ async def run() -> None:
             f"openapi={d.status_code}",
         )
 
-        # A15 — dashboard key unlocks the read surface (401 vs 200)
+        # A15 — Executive data requires a validated DB Admin session.
         r_no = await noauth.get("/api/v2/views/executive")
-        r_yes = await client.get(
+        r_tech = await client.get(
             "/api/v2/views/executive", headers=DASH_HEADERS
         )
+        r_admin = await client.get(
+            "/api/v2/views/executive", headers=ADMIN_USER_HEADERS
+        )
         check(
-            "A15 dashboard scope reads",
-            r_no.status_code == 401 and r_yes.status_code == 200,
-            f"without-key={r_no.status_code}, "
-            f"with-dashboard-key={r_yes.status_code}",
+            "A15 DB-role protected executive read",
+            r_no.status_code == 401
+            and r_tech.status_code == 403
+            and r_admin.status_code == 200,
+            f"anonymous={r_no.status_code}, technician={r_tech.status_code}, "
+            f"admin={r_admin.status_code}",
         )
 
         # A16 — fail-closed: zero keys configured -> 503 on protected
@@ -842,7 +923,8 @@ async def run() -> None:
         r = await noauth.post("/api/v2/telemetry", json={})
         check(
             "A16 fail-closed without keys",
-            r.status_code == 503 and "not configured" in r.json()["detail"],
+            r.status_code == 503
+            and r.json().get("detail", {}).get("code") == "api_auth_not_configured",
             f"status={r.status_code}",
         )
         auth.load_keys(

@@ -69,6 +69,7 @@ buffers feature rows in RAM, then flushes when the database returns.
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -78,7 +79,12 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from .api.auth import enforce_api_key, load_keys
+from .api.auth import (
+    configure_role_resolver,
+    enforce_api_key,
+    load_keys,
+    require_principal,
+)
 from .api.ingestion import IngestionService
 from .api import invitations as invitations_api
 from .api.schemas import (
@@ -121,6 +127,13 @@ SCHEMA_PATH = Path(__file__).parent / "db" / "schema.sql"
 
 repository = SigmoRepository()
 service = IngestionService(repository)
+configure_role_resolver(repository.user_role)
+
+
+def _request_id(request: Request) -> str:
+    """Use a bounded caller correlation id or generate a server id."""
+    supplied = request.headers.get("X-Request-ID", "").strip()
+    return supplied[:128] if supplied else str(uuid.uuid4())
 
 
 @asynccontextmanager
@@ -162,16 +175,15 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# API-key authentication (Section 7 hardening). Registered BEFORE CORS
-# (Starlette: last added = outermost) so CORS wraps auth and even
-# 401/403/503 responses carry the CORS headers browsers need.
+# Central authorization: device/server routes use scoped API keys; every
+# protected human-user route uses a server-validated Supabase Bearer session
+# plus a DB-backed role. Registered BEFORE CORS (Starlette: last added =
+# outermost) so CORS wraps 401/403/503 responses as well.
 app.add_middleware(BaseHTTPMiddleware, dispatch=enforce_api_key)
 
-# CORS (Phase 4): the Replit Agent frontend is served from a different
-# origin and must be able to fetch the assessment payload and POST
-# telemetry. Wildcard by MVP default; locked down per deployment via
-# CORS_ALLOW_ORIGINS. allow_credentials is False because the API is
-# key/token-free and the CORS spec forbids ``*`` + credentials.
+# CORS: production is locked to the deployed frontend origin. Bearer headers
+# are explicit and no cookie credentials are used, so allow_credentials stays
+# false.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(API.cors_allow_origins),
@@ -341,14 +353,17 @@ async def alerts(include_dismissed: bool = False) -> AlertsPayload:
 
 
 @app.delete("/api/v2/alerts/{alert_id}", response_model=AlertDismissalResult)
-async def dismiss_alert(alert_id: str) -> AlertDismissalResult:
-    """Dismiss ONE live alert (DELETE /api/v2/alerts/{alert_id}).
-
-    The alert disappears from the active list until its condition
-    clears; a re-triggering or escalating condition alerts again.
-    """
+async def dismiss_alert(alert_id: str, request: Request) -> AlertDismissalResult:
+    """Dismiss one live alert with an atomic, durable actor audit row."""
+    principal = require_principal(request)
     try:
-        affected, unknown = await service.dismiss_alerts([alert_id])
+        affected, unknown = await service.dismiss_alerts(
+            [alert_id],
+            actor_user_id=principal.user_id,
+            actor_role=principal.role,
+            actor_email=principal.email,
+            request_id=_request_id(request),
+        )
     except Exception as exc:
         logger.warning("Alert dismiss failure for %s: %s", alert_id, exc)
         raise HTTPException(
@@ -369,14 +384,19 @@ async def dismiss_alert(alert_id: str) -> AlertDismissalResult:
 
 @app.post("/api/v2/alerts/dismiss", response_model=AlertDismissalResult)
 async def dismiss_alerts_bulk(
-    request: AlertDismissRequest,
+    body: AlertDismissRequest,
+    request: Request,
 ) -> AlertDismissalResult:
-    """Dismiss several live alerts (POST /api/v2/alerts/dismiss).
-
-    Per-item honest accounting: unknown ids are echoed, never guessed.
-    """
+    """Dismiss live alerts and atomically append actor audit rows."""
+    principal = require_principal(request)
     try:
-        affected, unknown = await service.dismiss_alerts(request.alert_ids)
+        affected, unknown = await service.dismiss_alerts(
+            body.alert_ids,
+            actor_user_id=principal.user_id,
+            actor_role=principal.role,
+            actor_email=principal.email,
+            request_id=_request_id(request),
+        )
     except Exception as exc:
         logger.warning("Bulk alert dismiss failure: %s", exc)
         raise HTTPException(
@@ -385,20 +405,25 @@ async def dismiss_alerts_bulk(
             "(persistence store unreachable). Try again shortly.",
         ) from exc
     return AlertDismissalResult(
-        requested=len(request.alert_ids), affected=affected, unknown=unknown
+        requested=len(body.alert_ids), affected=affected, unknown=unknown
     )
 
 
 @app.post("/api/v2/alerts/restore", response_model=AlertDismissalResult)
 async def restore_alerts_bulk(
-    request: AlertDismissRequest,
+    body: AlertDismissRequest,
+    request: Request,
 ) -> AlertDismissalResult:
-    """Restore previously dismissed alerts (POST /api/v2/alerts/restore).
-
-    Idempotent: restoring an already-visible alert is a no-op success.
-    """
+    """Restore alerts and atomically append actor/outcome audit rows."""
+    principal = require_principal(request)
     try:
-        affected, unknown = await service.restore_alerts(request.alert_ids)
+        affected, unknown = await service.restore_alerts(
+            body.alert_ids,
+            actor_user_id=principal.user_id,
+            actor_role=principal.role,
+            actor_email=principal.email,
+            request_id=_request_id(request),
+        )
     except Exception as exc:
         logger.warning("Alert restore failure: %s", exc)
         raise HTTPException(
@@ -407,7 +432,7 @@ async def restore_alerts_bulk(
             "(persistence store unreachable). Try again shortly.",
         ) from exc
     return AlertDismissalResult(
-        requested=len(request.alert_ids), affected=affected, unknown=unknown
+        requested=len(body.alert_ids), affected=affected, unknown=unknown
     )
 
 
@@ -730,18 +755,10 @@ async def invite_technician(
     try:
         email = invitations_api.normalize_email(invite.email)
         invitations_api.ensure_configured()
-        bearer = request.headers.get("Authorization", "")
-        token = bearer[7:].strip() if bearer.startswith("Bearer ") else ""
-        if not token:
-            raise invitations_api.MissingSession(
-                "Missing session token — sign in again."
-            )
-        caller = await invitations_api.introspect_token(token)
-        caller_id = str(caller["id"])
-        if await repository.user_role(caller_id) != "admin":
-            raise invitations_api.NotAdmin(
-                "Only administrators can invite users."
-            )
+        principal = require_principal(request)
+        # Supabase session validation and DB Admin authorization already ran
+        # in the central middleware. Never re-trust a browser claim here.
+        caller_id = principal.user_id
         # Pre-check: an existing UNCONFIRMED user means Supabase will
         # re-send their invitation (200) — surfaced honestly as "resent".
         # A CONFIRMED user never reaches here (Supabase 409s first).
@@ -757,7 +774,7 @@ async def invite_technician(
             )
         logger.info(
             "Invitation sent: email=%s by admin=%s role=%s",
-            email, caller.get("email", caller_id), effective_role,
+            email, principal.email or caller_id, effective_role,
         )
         return {
             "status": "resent" if preexisting_id else "invited",

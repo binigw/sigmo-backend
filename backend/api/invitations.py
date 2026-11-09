@@ -8,17 +8,16 @@ requires a trip to the Supabase console. The technician receives an
 email link and sets their own password — passwords are never chosen
 by the admin and never transit the app.
 
-Security chain (three independent layers, ALL must pass):
+Security chain (both layers must pass in centralized auth middleware):
 
-  1. ``X-API-Key`` with dashboard/admin scope — the standard auth.py
-     middleware gate every other endpoint uses.
-  2. ``Authorization: Bearer <access token>`` of the signed-in Supabase
+  1. ``Authorization: Bearer <access token>`` of the signed-in Supabase
      user, verified SERVER-SIDE by token introspection
      (GET ``{SUPABASE_URL}/auth/v1/user``). Browser claims are never
      trusted; a missing/expired/revoked token is rejected.
-  3. ``public.user_roles.role == 'admin'`` for that user (DB-backed
-     RBAC). A missing role row is FAIL-CLOSED: the default role is
-     technician, and technicians cannot invite.
+  2. ``public.user_roles.role == 'admin'`` for that user (DB-backed
+     RBAC). A missing role row is FAIL-CLOSED: technicians cannot invite.
+
+No browser API key is required or trusted for this human-user operation.
 
 The Supabase service-role key lives ONLY in this service's environment
 (``SUPABASE_SERVICE_ROLE_KEY``) and is used exclusively for

@@ -48,6 +48,7 @@ failures = harness.failures
 
 
 async def run() -> None:
+    harness.configure_test_user_auth()
     repo = harness.CaptureRepository()
     sigmo_main.service._repo = repo
     sigmo_main.repository = repo
@@ -108,11 +109,11 @@ async def run() -> None:
     async with (
         httpx.AsyncClient(
             transport=transport, base_url="http://sigmo-test",
-            timeout=120.0, headers={"X-API-Key": harness.TEST_ADMIN_KEY},
+            timeout=120.0, headers=harness.ADMIN_PROXY_HEADERS,
         ) as admin,
         httpx.AsyncClient(
             transport=transport, base_url="http://sigmo-test",
-            timeout=120.0, headers={"X-API-Key": harness.TEST_DASHBOARD_KEY},
+            timeout=120.0, headers=harness.DASH_HEADERS,
         ) as client,
     ):
         # Clean 3-phase set: the classifier reads a fault (interturn)
@@ -145,7 +146,9 @@ async def run() -> None:
         )
 
         # ---- H3: executive == overview mean (one scoring rule) ----
-        r_exec = await client.get("/api/v2/views/executive")
+        r_exec = await client.get(
+            "/api/v2/views/executive", headers=harness.ADMIN_USER_HEADERS
+        )
         exec_payload = r_exec.json()
         overview_mean = None
         motors = r.json().get("motors") or []

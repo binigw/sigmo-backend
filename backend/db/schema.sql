@@ -170,6 +170,42 @@ CREATE TABLE IF NOT EXISTS alert_dismissals (
 CREATE INDEX IF NOT EXISTS idx_alert_dismissals_motor
     ON alert_dismissals (motor_id, dismissed_at DESC);
 
+-- Append-only user action ledger. Mutable alert_dismissals stores current
+-- inbox state; this table permanently records who dismissed/restored which
+-- live condition, when, under which DB role, and the exact result.
+CREATE TABLE IF NOT EXISTS alert_action_audit (
+    id                  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    alert_id            TEXT        NOT NULL,
+    motor_id            TEXT        NOT NULL,
+    alert_key           TEXT        NOT NULL,
+    action              TEXT        NOT NULL CHECK (action IN ('dismiss', 'restore')),
+    actor_user_id       UUID        NOT NULL,
+    actor_role          TEXT        NOT NULL CHECK (actor_role IN ('admin', 'technician')),
+    actor_email         TEXT,
+    acted_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    request_id          TEXT        NOT NULL CHECK (length(request_id) BETWEEN 1 AND 128),
+    outcome             TEXT        NOT NULL CHECK (
+        outcome IN ('dismissed', 'restored', 'already_visible')
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_alert_action_audit_alert
+    ON alert_action_audit (alert_id, acted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_alert_action_audit_actor
+    ON alert_action_audit (actor_user_id, acted_at DESC);
+
+CREATE OR REPLACE FUNCTION prevent_alert_action_audit_mutation()
+RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'alert_action_audit is append-only';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_alert_action_audit_append_only
+    ON alert_action_audit;
+CREATE TRIGGER trg_alert_action_audit_append_only
+BEFORE UPDATE OR DELETE ON alert_action_audit
+FOR EACH ROW EXECUTE FUNCTION prevent_alert_action_audit_mutation();
+
 -- 90-day retention for routine HEALTHY telemetry only. Baselines and
 -- fault logs are never touched by this routine (Section 10).
 CREATE OR REPLACE FUNCTION cleanup_healthy_telemetry() RETURNS INTEGER AS $$
@@ -203,6 +239,7 @@ ALTER TABLE public.fault_logs           ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.population_baseline  ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.plant_config         ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.alert_dismissals     ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.alert_action_audit   ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.personnel            ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_roles           ENABLE ROW LEVEL SECURITY;
 
@@ -213,3 +250,5 @@ REVOKE ALL ON public.fault_logs          FROM anon, authenticated;
 REVOKE ALL ON public.population_baseline FROM anon, authenticated;
 REVOKE ALL ON public.plant_config        FROM anon, authenticated;
 REVOKE ALL ON public.alert_dismissals    FROM anon, authenticated;
+REVOKE ALL ON public.alert_action_audit  FROM anon, authenticated;
+REVOKE ALL ON SEQUENCE public.alert_action_audit_id_seq FROM anon, authenticated;

@@ -16,6 +16,7 @@ the feature dataclasses produced by the DSP pipeline.
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -642,6 +643,102 @@ class SigmoRepository:
                 """,
                 [(mid, key, dismissed_by) for mid, key in pairs],
             )
+
+    async def dismiss_alerts_audited(
+        self,
+        pairs: list[tuple[str, str]],
+        *,
+        actor_user_id: str,
+        actor_role: str,
+        actor_email: str | None,
+        request_id: str,
+    ) -> int:
+        """Upsert dismissals and append audit rows in one transaction."""
+        if not pairs:
+            return 0
+        actor_uuid = uuid.UUID(actor_user_id)
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                for motor_id, alert_key in pairs:
+                    await conn.execute(
+                        """
+                        INSERT INTO alert_dismissals
+                            (motor_id, alert_key, dismissed_by)
+                        VALUES ($1, $2, $3)
+                        ON CONFLICT (motor_id, alert_key)
+                        DO UPDATE SET dismissed_at = now(),
+                                      dismissed_by = EXCLUDED.dismissed_by
+                        """,
+                        motor_id,
+                        alert_key,
+                        str(actor_uuid),
+                    )
+                    await conn.execute(
+                        """
+                        INSERT INTO alert_action_audit (
+                            alert_id, motor_id, alert_key, action,
+                            actor_user_id, actor_role, actor_email,
+                            request_id, outcome
+                        ) VALUES ($1,$2,$3,'dismiss',$4,$5,$6,$7,'dismissed')
+                        """,
+                        f"{motor_id}:{alert_key}",
+                        motor_id,
+                        alert_key,
+                        actor_uuid,
+                        actor_role,
+                        actor_email,
+                        request_id,
+                    )
+        return len(pairs)
+
+    async def restore_alerts_audited(
+        self,
+        pairs: list[tuple[str, str]],
+        *,
+        actor_user_id: str,
+        actor_role: str,
+        actor_email: str | None,
+        request_id: str,
+    ) -> int:
+        """Restore dismissals and append exact outcome rows atomically."""
+        if not pairs:
+            return 0
+        actor_uuid = uuid.UUID(actor_user_id)
+        pool = self._require_pool()
+        restored = 0
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                for motor_id, alert_key in pairs:
+                    removed = await conn.fetchval(
+                        """
+                        DELETE FROM alert_dismissals
+                        WHERE motor_id = $1 AND alert_key = $2
+                        RETURNING id
+                        """,
+                        motor_id,
+                        alert_key,
+                    )
+                    outcome = "restored" if removed is not None else "already_visible"
+                    restored += int(removed is not None)
+                    await conn.execute(
+                        """
+                        INSERT INTO alert_action_audit (
+                            alert_id, motor_id, alert_key, action,
+                            actor_user_id, actor_role, actor_email,
+                            request_id, outcome
+                        ) VALUES ($1,$2,$3,'restore',$4,$5,$6,$7,$8)
+                        """,
+                        f"{motor_id}:{alert_key}",
+                        motor_id,
+                        alert_key,
+                        actor_uuid,
+                        actor_role,
+                        actor_email,
+                        request_id,
+                        outcome,
+                    )
+        return restored
 
     async def delete_alert_dismissals(
         self, pairs: list[tuple[str, str]]

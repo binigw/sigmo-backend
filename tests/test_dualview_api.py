@@ -74,6 +74,7 @@ def _step_count(protocol: str) -> int:
 
 
 async def run() -> None:
+    harness.configure_test_user_auth()
     repo = harness.CaptureRepository()
     sigmo_main.service._repo = repo  # service path (ingest + views)
     sigmo_main.repository = repo     # admin path (assets + plant config)
@@ -103,7 +104,7 @@ async def run() -> None:
     async with (
         httpx.AsyncClient(
             transport=transport, base_url="http://sigmo-test",
-            timeout=120.0, headers={"X-API-Key": harness.TEST_ADMIN_KEY},
+            timeout=120.0, headers=harness.ADMIN_PROXY_HEADERS,
         ) as client,
         httpx.AsyncClient(
             transport=transport, base_url="http://sigmo-test", timeout=120.0
@@ -463,12 +464,16 @@ async def run() -> None:
             f"view={r_view.status_code}, admin={r_adm.status_code}",
         )
 
-        # ---- D18: fail-closed without keys -----------------------------
+        # ---- D18: server-key routes fail closed without key config -----
         auth.reset_keys()
-        r = await noauth.get("/api/v2/views/executive")
+        r = await noauth.get(
+            "/api/v2/admin/motor-assets",
+            headers=harness.ADMIN_USER_HEADERS,
+        )
         check(
-            "D18 fail-closed without keys",
-            r.status_code == 503 and "not configured" in r.json()["detail"],
+            "D18 Admin route fails closed without server-key config",
+            r.status_code == 503
+            and r.json().get("detail", {}).get("code") == "api_auth_not_configured",
             f"status={r.status_code}",
         )
         auth.load_keys(

@@ -50,6 +50,7 @@ SEVERITY_FOR_STAGE = {
 
 
 async def run() -> None:
+    harness.configure_test_user_auth()
     repo = harness.CaptureRepository()
     sigmo_main.service._repo = repo
     sigmo_main.repository = repo
@@ -70,11 +71,11 @@ async def run() -> None:
     async with (
         httpx.AsyncClient(
             transport=transport, base_url="http://sigmo-test",
-            timeout=120.0, headers={"X-API-Key": harness.TEST_ADMIN_KEY},
+            timeout=120.0, headers=harness.ADMIN_PROXY_HEADERS,
         ) as admin,
         httpx.AsyncClient(
             transport=transport, base_url="http://sigmo-test",
-            timeout=120.0, headers={"X-API-Key": harness.TEST_DASHBOARD_KEY},
+            timeout=120.0, headers=harness.DASH_HEADERS,
         ) as client,
         httpx.AsyncClient(
             transport=transport, base_url="http://sigmo-test", timeout=120.0
@@ -147,11 +148,11 @@ async def run() -> None:
             "/api/v2/alerts/dismiss", json={"alert_ids": []}
         )
         check(
-            "AL3 auth (no key 401, device 403 GET+DELETE, dashboard "
-            "200, empty ids 422)",
+            "AL3 auth (no session 401, device key alone 401, valid "
+            "Technician Bearer 200, empty ids 422)",
             r_no.status_code == 401
-            and r_dev.status_code == 403
-            and r_dev_del.status_code == 403
+            and r_dev.status_code == 401
+            and r_dev_del.status_code == 401
             and r_dash.status_code == 200
             and r_empty.status_code == 422,
             f"noauth={r_no.status_code}, dev={r_dev.status_code}, "
@@ -205,7 +206,23 @@ async def run() -> None:
             and flagged.get("dismissed_at")
             and r_restore.status_code == 200
             and r_restore.json().get("affected") == 1
-            and alert_id in back_ids,
+            and alert_id in back_ids
+            and any(
+                row.get("alert_id") == alert_id
+                and row.get("action") == "dismiss"
+                and row.get("actor_role") == "technician"
+                and row.get("actor_user_id", "").endswith("0002")
+                and row.get("acted_at") is not None
+                and row.get("request_id")
+                for row in repo.alert_action_audit_rows
+            )
+            and any(
+                row.get("alert_id") == alert_id
+                and row.get("action") == "restore"
+                and row.get("outcome") == "restored"
+                and row.get("actor_role") == "technician"
+                for row in repo.alert_action_audit_rows
+            ),
             f"flagged={str(flagged)[:120]}, restore="
             f"{r_restore.status_code}, back_active={alert_id in back_ids}",
         )

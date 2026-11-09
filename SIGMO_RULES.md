@@ -397,29 +397,36 @@ end-to-end from Supabase rows.
 
 ---
 
-## 15. ESP32 FIRMWARE & WOKWI SIMULATION PROTOCOL (MTR-PILOT-01)
+---
 
-- **HARDWARE MAPPING & SCOPE:**
+## 15. ESP32 PRODUCTION FIRMWARE PROTOCOL (MTR-PILOT-01)
+
+- **PHYSICAL HARDWARE MAPPING & SCOPE:**
   - Target Motor: `MTR-PILOT-01` (75 kW, ~140 A FLA).
   - Pure MCSA exclusively (`Ia`, `Ib`, `Ic` current waveforms). Zero extra sensors (§4.1).
   - Pin Allocation (ADC1 Only): `GPIO 32` (Phase A / Ia), `GPIO 33` (Phase B / Ib), `GPIO 34` (Phase C / Ic).
-  - Wokwi Simulation Setup: Map physical SCT-019 CT sensors to 3× Potentiometers for input waveform generation.
+  - Inputs MUST come from three physical SCT-019 current transformers through reviewed burden, bias, anti-alias, clamp, isolation, grounding, and enclosure circuitry.
+  - Synthetic signal generators, virtual sensor substitutions, potentiometer substitutes, and browser-based firmware emulation are not production evidence and MUST NOT be part of the active firmware workflow.
 
 - **SAMPLING ENGINE & FREERTOS DUAL-CORE:**
-  - Sampling Rate: Exactly 10,240 Hz via I2S DMA.
+  - Sampling Rate: Exactly 10,240 Hz per phase via the ESP32 ADC1 digital controller/I2S DMA path.
   - Frame Size: Exactly 2048 raw samples per frame per phase.
   - Core 1 Task: Continuous high-speed ADC1 sampling into ping-pong DMA buffers.
-  - Core 0 Task: Wi-Fi stack, network reconnections, and non-blocking HTTP POST payload transmission.
+  - Core 0 Task: Wi-Fi stack, network reconnections, and non-blocking HTTPS payload transmission.
+  - If the required acquisition engine, rate, channel identity, or sample-quality contract is unavailable, firmware MUST fail closed and MUST NOT transmit a diagnostic verdict.
 
-- **CLOUD INTEGRATION & SIMULATION NETWORK:**
-  - Wi-Fi SSID: `Wokwi-GUEST` (Virtual open network for Wokwi testing).
+- **SECURE NETWORK & CLOUD INTEGRATION:**
+  - Wi-Fi credentials and device credentials MUST be provisioned outside tracked source files; open test-network defaults are forbidden.
+  - Every physical node MUST use a per-device credential bound server-side to its authorized `device_id` and `motor_id`.
+  - TLS certificate and hostname verification are mandatory. `setInsecure()` is forbidden in production firmware.
   - Direct Live API Target: `POST https://sigmo-backend-w4cx.onrender.com/api/v2/telemetry`.
-  - JSON Payload: Full raw array telemetry matching Sigmo V2 API specifications.
+  - JSON Payload: Full raw-array telemetry matching the active Sigmo V2 API specification.
 
 - **ZERO FAKE CODE DIRECTIVE (§3 COMPLIANCE):**
-  - Provide 100% complete, compilable, and production-ready C++ firmware.
-  - Zero mock data generators, zero `TODO` placeholders, zero empty functions. Code must compile natively both in Wokwi and on physical ESP32 DevKit hardware.
+  - Provide 100% complete, compilable, production-oriented C++ firmware for the physical ESP32 DevKit target.
+  - Zero mock data generators, zero `TODO` placeholders, zero empty functions, and zero fabricated hardware evidence.
+  - Build success is software evidence only; calibrated bench evidence and supervised physical-motor evidence remain mandatory before commercial release.
 
 ====================================================================
-END OF RULEBOOK — SIGMO V2 | Version 1.1 | Original: 2026-09-21 | Amendment §14 (Deterministic RUL via Slope Extrapolation): 2026-09-24 | Amendment §15 (ESP32 Firmware & Wokwi Simulation Protocol): 2026-10-06
+END OF RULEBOOK — SIGMO V2 | Version 1.2 | Original: 2026-09-21 | Amendment §14 (Deterministic RUL via Slope Extrapolation): 2026-09-24 | Amendment §15 (Physical ESP32 Production Firmware Protocol): 2026-11-07
 ====================================================================

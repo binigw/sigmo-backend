@@ -43,6 +43,7 @@ ACTIVE_VERSION = harness.ACTIVE_VERSION
 
 
 async def run() -> None:
+    harness.configure_test_user_auth()
     repo = harness.CaptureRepository()
     sigmo_main.service._repo = repo
     auth.load_keys(
@@ -67,11 +68,11 @@ async def run() -> None:
     async with (
         httpx.AsyncClient(
             transport=transport, base_url="http://sigmo-test",
-            timeout=120.0, headers={"X-API-Key": harness.TEST_ADMIN_KEY},
+            timeout=120.0, headers=harness.ADMIN_PROXY_HEADERS,
         ) as admin,
         httpx.AsyncClient(
             transport=transport, base_url="http://sigmo-test",
-            timeout=120.0, headers={"X-API-Key": harness.TEST_DASHBOARD_KEY},
+            timeout=120.0, headers=harness.DASH_HEADERS,
         ) as client,
         httpx.AsyncClient(
             transport=transport, base_url="http://sigmo-test", timeout=120.0
@@ -218,8 +219,8 @@ async def run() -> None:
         r_no = await noauth.get("/api/v2/motors/MTR-TREND/history")
         r_dev = await device_client.get("/api/v2/motors/MTR-TREND/history")
         check(
-            "T7 auth (no key 401, device scope 403, dashboard reads)",
-            r_no.status_code == 401 and r_dev.status_code == 403,
+            "T7 auth (no session 401, device key alone 401, Bearer reads)",
+            r_no.status_code == 401 and r_dev.status_code == 401,
             f"noauth={r_no.status_code}, device={r_dev.status_code}",
         )
 

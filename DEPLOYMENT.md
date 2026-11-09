@@ -37,9 +37,17 @@ Replit Dashboard ──(X-API-Key: dashboard)─┤
 ቁልፎች በ `SIGMO_API_KEYS` environment variable ውስጥ ብቻ ይኖራሉ (Render Secrets)፡
 ቅርጸት፡ `key1:device,key2:dashboard,key3:admin`
 
+> **የ Render value ጥንቃቄ:** ይህን እንደ አንድ እሴት ያስገቡ፤ `SIGMO_API_KEYS=` የሚለውን
+> አይጨምሩ፣ በ quote (`"`) አይክበቡ፣ semicolon (`;`) አይጠቀሙ። እያንዳንዱ
+> entry በትክክል አንድ `:` ሊኖረው እና scope ከ `device`, `dashboard`, `admin`
+> አንዱ ሊሆን ይገባል። በስልክ `sigmo_device_key.txt` ውስጥ ግን **raw device
+> key ብቻ** ይግባ — `:device` አይጨምሩበት።
+
 **መቀየር (rotation):** አዲስ ቁልፍ ፍጠሩ → በ Render → Environment ውስጥ
 `SIGMO_API_KEYS` ያዘምኑ → Save & Deploy። ያለ ቁልፍ ማንኛውም የተጠበቀ endpoint
 **503** ይመልሳል (fail-closed) — ስለዚህ ቁልፍ ሳይሰበሰብ አገልግሎት በጭራሽ ክፍት አይሆንም።
+Malformed value ካለ application startup ይቆማል፤ log ውስጥ entry number ብቻ
+ይታያል እንጂ ሚስጥራዊው key አይታተምም።
 
 **ESP32 firmware ማስተካከያ** (HTTP POST ላይ አንድ መስመር ይጨምሩ)፡
 ```cpp
@@ -114,6 +122,7 @@ RUL አይሰላም፣ asset registry አይሰራም (degraded mode)።
 
 | ምልክት | ምክንያት / መፍትሔ |
 |---|---|
+| Deploy failed + `Application startup failed` | failed deploy ውስጥ **የመጀመሪያውን traceback/error** ይክፈቱ። `Invalid SIGMO_API_KEYS entry #…` ከሆነ ከላይ ባለው exact `key:scope` format ያስተካክሉ። Public health 200 መመለሱ የቀድሞው release ጤናማ መሆኑን ብቻ ሊያሳይ ይችላል፤ failed release እንደተሳካ ማስረጃ አይደለም። |
 | ሁሉም ጥሪ 503 | `SIGMO_API_KEYS` አልተሰበሰበም — Render Environment ያስተካክሉ |
 | 401 | ቁልፍ የለም ወይም የተሳሳተ — `X-API-Key` header ያረጋግጡ |
 | 403 | ትክክለኛ ቁልፍ ግን የተሳሳተ scope — ለምሳሌ dashboard key በ telemetry POST ላይ |

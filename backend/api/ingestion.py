@@ -1566,28 +1566,45 @@ class IngestionService:
         return pairs, unknown
 
     async def dismiss_alerts(
-        self, alert_ids: list[str], dismissed_by: str = "dashboard"
+        self,
+        alert_ids: list[str],
+        *,
+        actor_user_id: str,
+        actor_role: str,
+        actor_email: str | None,
+        request_id: str,
     ) -> tuple[int, list[str]]:
-        """Dismiss live alerts (single DELETE + bulk POST).
-
-        Returns (affected_count, unknown_ids). Raises when the
-        persistence store is unreachable — the caller answers 503.
-        """
+        """Dismiss live alerts with state + audit in one DB transaction."""
         pairs, unknown = await self._alert_pairs_for_ids(alert_ids)
         if pairs:
-            await self._repo.upsert_alert_dismissals(pairs, dismissed_by)
+            await self._repo.dismiss_alerts_audited(
+                pairs,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                actor_email=actor_email,
+                request_id=request_id,
+            )
         return len(pairs), unknown
 
     async def restore_alerts(
-        self, alert_ids: list[str]
+        self,
+        alert_ids: list[str],
+        *,
+        actor_user_id: str,
+        actor_role: str,
+        actor_email: str | None,
+        request_id: str,
     ) -> tuple[int, list[str]]:
-        """Restore previously dismissed alerts (POST .../restore).
-
-        Idempotent: restoring a visible alert is a no-op success.
-        """
+        """Restore alerts with exact per-item outcome audit rows."""
         pairs, unknown = await self._alert_pairs_for_ids(alert_ids)
         if pairs:
-            await self._repo.delete_alert_dismissals(pairs)
+            await self._repo.restore_alerts_audited(
+                pairs,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                actor_email=actor_email,
+                request_id=request_id,
+            )
         return len(pairs), unknown
 
     async def technician_view(self, motor_id: str) -> TechnicianViewPayload:
