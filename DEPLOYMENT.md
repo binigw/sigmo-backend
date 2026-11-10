@@ -9,57 +9,34 @@
 ## 1. ማጣቀሻ (Architecture)
 
 ```
-ESP32 ሞተሮች ──(X-API-Key: device)──► Render (FastAPI + v6c model)
-                                        │
-Replit Dashboard ──(X-API-Key: dashboard)─┤
-                                        │
-አስተዳደር (እርስዎ) ──(X-API-Key: admin)─────┤
-                                        ▼
-                                  Supabase PostgreSQL
-                        (telemetry, RUL history, assets, rates)
+Physical ESP32 ──(per-device X-API-Key)──► Render FastAPI
+Signed-in user ──(Supabase Bearer + DB role)──► Render protected user routes
+Admin browser ──► Vercel server proxy ──(server Admin key + caller Bearer)──► Render Admin routes
+                                                        │
+                                                        ▼
+                                                Supabase PostgreSQL
 ```
 
 ---
 
-## 2. API Keys (አስተዳደር)
+## 2. Credentials እና human authorization
 
-ሁሉም የተጠበቁ endpoints `X-API-Key` header ይጠይቃሉ። ቁልፎች በየ scope እንደሚከተለው፡
-
-| Scope | ምን ማድረግ ይችላል | ማን ይጠቀመው |
+| Credential/principal | የተፈቀደለት ስራ | የማይፈቀድለት |
 |---|---|---|
-| `device` | `POST /api/v2/telemetry` ብቻ | ESP32 ኖዶች |
-| `dashboard` | `GET /api/v2/motors/*` + `GET /api/v2/views/*` | Replit frontend / ሞባይል አፕ |
-| `admin` | ሁሉም — telemetry + reads + `/api/v2/admin/*` + maintenance | እርስዎ (commissioning) |
+| Per-device credential | የተመዘገበው physical ESP32 ወደ telemetry endpoint መላክ | Human reads፣ Admin action፣ ሌላ motor/device identity |
+| Valid Technician Bearer + DB role | የተፈቀዱ operational reads/actions | Executive data እና Admin mutations |
+| Valid Admin Bearer + DB role | Admin user operations | Server-held keyን browser ውስጥ መቀበል |
+| Server-held Admin key + valid caller Bearer | Render Admin trust boundary | Static key-only access |
 
-**ክፍት endpoints (ቁልፍ አያስፈልጋቸውም):** `/api/v2/health`, `/api/v2/models/active`,
-`/docs`, `/openapi.json`።
+`dashboard` scope ያለው legacy compatibility value human authorization አይሰጥም። Protected human routes valid Supabase Bearer እና `public.user_roles` DB role ይጠይቃሉ።
 
-ቁልፎች በ `SIGMO_API_KEYS` environment variable ውስጥ ብቻ ይኖራሉ (Render Secrets)፡
-ቅርጸት፡ `key1:device,key2:dashboard,key3:admin`
+Production API credentials Render secret store ውስጥ `SIGMO_API_KEYS` በሚለው environment variable ብቻ ይኖራሉ። እያንዳንዱ entry server-issued credential፣ አንድ colon፣ እና `device`፣ `dashboard` ወይም `admin` scope ይይዛል። Documentation፣ source፣ build log፣ screenshot ወይም chat ውስጥ real value ፈጽሞ አይገባም።
 
-> **የ Render value ጥንቃቄ:** ይህን እንደ አንድ እሴት ያስገቡ፤ `SIGMO_API_KEYS=` የሚለውን
-> አይጨምሩ፣ በ quote (`"`) አይክበቡ፣ semicolon (`;`) አይጠቀሙ። እያንዳንዱ
-> entry በትክክል አንድ `:` ሊኖረው እና scope ከ `device`, `dashboard`, `admin`
-> አንዱ ሊሆን ይገባል። በስልክ `sigmo_device_key.txt` ውስጥ ግን **raw device
-> key ብቻ** ይግባ — `:device` አይጨምሩበት።
+> **የ Render value ጥንቃቄ:** `SIGMO_API_KEYS=` የሚለውን በvalue ውስጥ አይጨምሩ፣ valueን በquote አይክበቡ፣ semicolon አይጠቀሙ። Malformed entry application startupን fail-closed ያደርጋል፤ log ውስጥ entry number ብቻ ይታያል እንጂ raw credential አይታተምም።
 
-**መቀየር (rotation):** አዲስ ቁልፍ ፍጠሩ → በ Render → Environment ውስጥ
-`SIGMO_API_KEYS` ያዘምኑ → Save & Deploy። ያለ ቁልፍ ማንኛውም የተጠበቀ endpoint
-**503** ይመልሳል (fail-closed) — ስለዚህ ቁልፍ ሳይሰበሰብ አገልግሎት በጭራሽ ክፍት አይሆንም።
-Malformed value ካለ application startup ይቆማል፤ log ውስጥ entry number ብቻ
-ይታያል እንጂ ሚስጥራዊው key አይታተምም።
+**ESP32:** Active firmware `X-API-Key` headerን ከuntracked `sigmo_secrets.h` የተጫነውን real `DEVICE_API_KEY` variable በመጠቀም ይልካል። Source ውስጥ literal value ማስገባት የተከለከለ ነው።
 
-**ESP32 firmware ማስተካከያ** (HTTP POST ላይ አንድ መስመር ይጨምሩ)፡
-```cpp
-httpPost.addHeader("X-API-Key", "DEVICE-KEY-እዚህ");
-```
-
-**Replit frontend fetch ማስተካከያ**፡
-```javascript
-fetch(`${BASE}/api/v2/views/executive`, {
-  headers: { "X-API-Key": "DASHBOARD-KEY-እዚህ" }
-})
-```
+**Frontend:** Current Supabase session access tokenን `Authorization: Bearer` header ላይ ይልካል። `VITE_API_KEY` ወይም browser-held Admin key መጠቀም የተከለከለ ነው።
 
 ---
 
@@ -72,23 +49,10 @@ RUL አይሰላም፣ asset registry አይሰራም (degraded mode)።
 2. - Name: `sigmo-production`
    - Database Password: **ጠንካራ የይለፍ ቃል ፍጠሩ እና ያስቀምጡ** (ለምሳሌ 20+ ቁምፊዎች)
    - Region: **Central EU (Frankfurt)** — ከ Render ጋር አንድ ክልል (ዝቅተኛ latency)
-3. Project ሲነሳ (≈2 ደቂቃ)፡ **Connect** (ወይም Project Settings → Database) →
-   **Connection pooling → Session mode** URI ቅዳ። ቅርጸቱ እንዲህ ይመስላል፡
-   ```
-   postgresql://postgres.abcdefghijklmnop:[YOUR-PASSWORD]@aws-0-eu-central-1.pooler.supabase.com:5432/postgres
-   ```
-4. `[YOUR-PASSWORD]` የፈጠሩትን የይለፍ ቃል በመተካት ይስተካክሉ፣ እና በመጨረሻ
-   `?sslmode=require` ይጨምሩ፡
-   ```
-   postgresql://postgres.abcdefghijklmnop:YourPassword@aws-0-eu-central-1.pooler.supabase.com:5432/postgres?sslmode=require
-   ```
-   > በጥንቃቄ፡ **Session mode (port 5432)** ብቻ ይጠቀሙ — Transaction mode
-   > (port 6543) ከ asyncpg prepared statements ጋር አይስማማም።
-5. ይህን ሙሉ ሐረግ (connection string) በ **Render → sigmo-backend →
-   Environment → Add Environment Variable** ውስጥ፡
-   - Key: `DATABASE_URL`
-   - Value: (ከደረጃ 4 የወጣው)
-   ከዚያ **Save** (በራስ-ሰር redeploy ያደርጋል)።
+3. Project ሲነሳ፡ **Connect** (ወይም Project Settings → Database) →
+   **Connection pooling → Session mode** ይምረጡ። Supabase የሚያቀርበውን actual project URI በprivate credential manager ውስጥ ያስቀምጡ፤ documentation፣ chat ወይም source ውስጥ አይቅዱት።
+4. Supabase የሰጠው actual Session-mode URI TLSን እንዲጠይቅ ያረጋግጡ። **Session mode (port 5432)** ብቻ ይጠቀሙ — Transaction mode (port 6543) ከasyncpg prepared statements ጋር አይስማማም።
+5. Actual URIን Render → `sigmo-backend` → Environment ውስጥ `DATABASE_URL` secret አድርገው ያስቀምጡ እና Save ያድርጉ። Secret valueን deployment log ወይም screenshot ውስጥ አያሳዩ።
 6. **ማረጋገጫ፡** `https://sigmo-backend-w4cx.onrender.com/api/v2/health` ሲጎትቱ
    `"database_connected": true` መሆኑን ያዩ።
 7. **Schema በራስ-ሰር ይፈጠራል** — ምንም SQL በእጅ መሮጥ አያስፈልግም፤ አገልግሎቱ ሲነሳ

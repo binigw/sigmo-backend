@@ -34,14 +34,16 @@ The repository is directly buildable:
 CORS is open (`*`) by default so external frontends (e.g. Replit) can
 fetch immediately; lock it down by setting `CORS_ALLOW_ORIGINS`.
 
-## Authentication (Section 7)
+## Authentication
 
-All protected endpoints require the `X-API-Key` header. Three scopes:
-`device` (ESP32 → POST telemetry), `dashboard` (frontend → GET reads),
-`admin` (commissioning → everything). Open paths: `/api/v2/health`,
-`/api/v2/models/active`, `/docs`. **Fail-closed:** with no keys
-configured, protected endpoints return 503 until real keys are
-commissioned.
+Physical telemetry uses a scoped `X-API-Key` credential issued to the
+commissioned ESP32 node. Protected human-user routes instead require a
+server-validated Supabase Bearer session and the caller's database-backed
+`public.user_roles` value. Admin backend routes require both the server-held
+Admin key and an authorized human session; a static key alone grants nothing.
+Open paths are limited to the explicitly configured public endpoints.
+Authentication fails closed when the required production configuration is
+absent.
 
 ## Configuration (environment / Secrets)
 
@@ -50,8 +52,10 @@ commissioned.
   runs in degraded store-and-forward mode** (ingestion, gating, and ML
   verdicts still work; persisted history, RUL, and admin writes
   require the database).
-- `SIGMO_API_KEYS` — comma-separated `key:scope` pairs, e.g.
-  `abc123:device,def456:dashboard,ghi789:admin`.
+- `SIGMO_API_KEYS` — comma-separated production credential/scope pairs.
+  Each entry contains one server-issued credential, one colon, and one of the
+  exact scopes `device`, `dashboard`, or `admin`. Real values belong only in
+  the deployment secret store and are never shown in documentation.
 - `CORS_ALLOW_ORIGINS` — optional comma-separated origin allowlist.
 
 See `DEPLOYMENT.md` for the full commissioning guide.
