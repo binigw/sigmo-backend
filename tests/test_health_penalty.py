@@ -119,9 +119,32 @@ async def run() -> None:
         # Clean 3-phase set: the classifier reads a fault (interturn)
         # while the electrical gates stay HEALTHY — the field scenario.
         wave = harness.three_phase_window((10.0, 10.0, 10.0))
-        await harness.send_window(admin, "MTR-HLT", wave)
+        await harness.send_window(
+            admin, "MTR-HLT", wave, start_seq=0
+        )
+        r_first = await client.get("/api/v2/motors")
+        first_entry = next(
+            (
+                m
+                for m in (r_first.json().get("motors") or [])
+                if m["motor_id"] == "MTR-HLT"
+            ),
+            None,
+        )
+        check(
+            "H2a first gate-HEALTHY model vote is not an active fault",
+            first_entry is not None and first_entry["is_fault"] is False,
+            f"first={first_entry}",
+        )
+        for window_index in range(1, 5):
+            await harness.send_window(
+                admin,
+                "MTR-HLT",
+                wave,
+                start_seq=window_index * harness.FRAMES_PER_WINDOW,
+            )
 
-        # ---- H2: overview penalty (gate-HEALTHY fault verdict) ----
+        # ---- H2: overview penalty after temporal confirmation -------
         r = await client.get("/api/v2/motors")
         entry = next(
             (
@@ -170,8 +193,8 @@ async def run() -> None:
         r_f = await client.get("/api/v2/faults?motor_id=MTR-HLT")
         faults = r_f.json().get("faults") or []
         check(
-            "H4 gate-HEALTHY detection surfaces in fault episodes "
-            "(unconfirmed flags honest)",
+            "H4 temporally confirmed gate-HEALTHY detection surfaces in "
+            "fault episodes (four-signal flag remains honest)",
             r_f.status_code == 200
             and len(faults) == 1
             and faults[0]["motor_id"] == "MTR-HLT"

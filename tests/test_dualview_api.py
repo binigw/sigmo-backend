@@ -15,9 +15,9 @@ Test matrix:
   D4:  admin endpoints — asset registration + plant config (HTTP)
   D5:  executive payload, rates UNCONFIGURED — explicit
        rate_not_configured statuses (zero-fake directive)
-  D6:  executive payload, rates configured — honest PARTIAL computation
-       naming exactly which at-risk motors lack rates
-  D6b: executive payload, all assets registered — fully computed figures
+  D6:  executive payload, rates configured — unconfirmed model output
+       cannot create financial risk or a missing-rate requirement
+  D6b: registering a healthy/unconfirmed asset does not invent risk
   D7:  executive RUL window — Section 14 protocol status, binding motor
   D8:  executive directive — deterministic strategic sentence
   D9:  technician payload (faulty motor) — all Section 6.b fields,
@@ -252,14 +252,15 @@ async def run() -> None:
         risk1 = e1["financial_risk_exposure_etb"]
         energy1 = e1["energy_efficiency_loss_penalty_etb"]
         summary = e1["critical_asset_risk_summary"]
-        # MTR-HEALTHY is Stage 2 on this synthetic rig but unregistered
-        # (no nameplate / no cost) -> both figures must be honest
-        # PARTIAL computations naming exactly what is missing.
+        # MTR-HEALTHY has only one non-HEALTHY classifier vote. The
+        # mandatory confirmation gate keeps it Stage 1 and outside
+        # downtime-risk exposure. Energy accounting still names its missing
+        # nameplate because that plant metric covers every streaming motor.
         check(
-            "D6 executive partial-rate honesty",
+            "D6 unconfirmed output cannot create financial risk",
             risk1["value_etb"] == 36000.0  # MTR-FAULTY: 8h x 4500 ETB
-            and risk1["status"] == "partial_rates_configured"
-            and risk1["unconfigured_items"] == ["MTR-HEALTHY"]
+            and risk1["status"] == "computed"
+            and risk1["unconfigured_items"] == []
             and energy1["value_etb"] is not None
             and energy1["value_etb"] > 1000.0
             and energy1["status"] == "partial_rates_configured"
@@ -269,9 +270,10 @@ async def run() -> None:
             + summary["stage_3_4_critical_failure_risk"] == 2
             and summary["stage_2_moderate_risk"]
             + summary["stage_3_4_critical_failure_risk"] >= 1,
-            f"risk={risk1['value_etb']:,.0f} ETB, "
-            f"energy={energy1['value_etb']:,.0f} ETB/mo, "
-            f"missing={risk1['unconfigured_items']}, "
+            f"risk={risk1['value_etb']:,.0f} ETB/{risk1['status']}, "
+            f"energy={energy1['value_etb']:,.0f} ETB/mo/{energy1['status']}, "
+            f"missing={risk1['unconfigured_items']}/"
+            f"{energy1['unconfigured_items']}, "
             f"summary=({summary['healthy']}/"
             f"{summary['stage_2_moderate_risk']}/"
             f"{summary['stage_3_4_critical_failure_risk']})",
@@ -375,7 +377,7 @@ async def run() -> None:
             "unregistered motor: null; registered motor: 6316-C3",
         )
 
-        # ---- D6b: full registration -> fully computed figures ---------
+        # ---- D6b: registration does not manufacture healthy risk ------
         await client.put(
             "/api/v2/admin/motor-assets/MTR-HEALTHY",
             json=dict(asset_payload, nameplate_kw=55.0,
@@ -387,13 +389,15 @@ async def run() -> None:
         risk2 = e2["financial_risk_exposure_etb"]
         energy2 = e2["energy_efficiency_loss_penalty_etb"]
         check(
-            "D6b executive fully computed",
+            "D6b healthy registration does not invent risk",
             risk2["status"] == "computed"
-            and risk2["value_etb"] == 36000.0 + 8 * 2000.0
+            and risk2["value_etb"] == 36000.0
             and energy2["status"] == "computed"
-            and energy2["value_etb"] > e1["energy_efficiency_loss_penalty_etb"]["value_etb"],
-            f"risk={risk2['value_etb']:,.0f} ETB, "
-            f"energy={energy2['value_etb']:,.0f} ETB/mo",
+            and energy2["value_etb"]
+                > e1["energy_efficiency_loss_penalty_etb"]["value_etb"],
+            f"risk={risk2['value_etb']:,.0f} ETB/{risk2['status']}, "
+            f"energy={energy2['value_etb']!r} ETB/mo/{energy2['status']}, "
+            f"before={e1['energy_efficiency_loss_penalty_etb']['value_etb']!r}",
         )
 
         # ---- D12/D13: 404 paths ---------------------------------------

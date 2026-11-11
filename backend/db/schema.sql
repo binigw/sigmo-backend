@@ -117,7 +117,8 @@ CREATE TABLE IF NOT EXISTS telemetry_features (
     -- classifier is trained on steady-state windows only).
     predicted_class     TEXT,
     model_confidence    DOUBLE PRECISION,
-    model_version       TEXT
+    model_version       TEXT,
+    fault_confirmed     BOOLEAN NOT NULL DEFAULT FALSE
 );
 -- Idempotent migration for databases provisioned before the Phase-4
 -- wiring (apply_schema runs at every boot; ADD COLUMN IF NOT EXISTS is
@@ -125,7 +126,8 @@ CREATE TABLE IF NOT EXISTS telemetry_features (
 ALTER TABLE telemetry_features
     ADD COLUMN IF NOT EXISTS predicted_class TEXT,
     ADD COLUMN IF NOT EXISTS model_confidence DOUBLE PRECISION,
-    ADD COLUMN IF NOT EXISTS model_version TEXT;
+    ADD COLUMN IF NOT EXISTS model_version TEXT,
+    ADD COLUMN IF NOT EXISTS fault_confirmed BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_telemetry_motor_time
     ON telemetry_features (motor_id, recorded_at DESC);

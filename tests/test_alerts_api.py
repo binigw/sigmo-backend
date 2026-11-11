@@ -11,7 +11,7 @@ Test matrix:
   AL1: plant with no telemetry yet -> zero alerts, honest payload shape
   AL2: faulty motor -> one derived alert (id/key format, severity vs
       stage consistency, verdict echo, evidence fields); every derived
-      alert satisfies the derivation rule (Stage >= 2 or is_fault)
+      first vote is suppressed and every alert is confirmation-gated
   AL3: auth matrix — no key 401, device scope 403 (GET + DELETE),
       dashboard 200; empty alert_ids body -> 422
   AL4: single dismiss (DELETE) hides the alert; repeat is idempotent;
@@ -102,8 +102,25 @@ async def run() -> None:
             f"status={r.status_code}, body={str(body)[:120]}",
         )
 
-        # ---- AL2: faulty motor -> one derived alert -----------------
-        await harness.send_window(admin, "MTR-ALR", faulty)
+        # ---- AL2: first vote suppressed; stable history alerts ------
+        await harness.send_window(
+            admin, "MTR-ALR", faulty, start_seq=0
+        )
+        r_first = await client.get("/api/v2/alerts")
+        first_target = next(
+            (
+                a for a in (r_first.json().get("alerts") or [])
+                if a.get("motor_id") == "MTR-ALR"
+            ),
+            None,
+        )
+        for window_index in range(1, 5):
+            await harness.send_window(
+                admin,
+                "MTR-ALR",
+                faulty,
+                start_seq=window_index * harness.FRAMES_PER_WINDOW,
+            )
         await harness.send_window(admin, "MTR-ALR-OK", healthy)
         r = await client.get("/api/v2/alerts")
         body = r.json() if r.status_code == 200 else {}
@@ -124,15 +141,12 @@ async def run() -> None:
             and isinstance(target.get("model_confidence"), (int, float))
             and "recorded_at" in target
         )
-        derivation_rule = all(
-            (a.get("stage") or 0) >= 2 or a.get("is_fault")
-            for a in alerts
-        )
+        derivation_rule = all(a.get("is_fault") is True for a in alerts)
         check(
             "AL2 faulty motor -> derived alert (id/key, severity vs "
             "stage, verdict echo, derivation rule)",
-            ok_shape and derivation_rule,
-            f"target={str(target)[:160]}, "
+            first_target is None and ok_shape and derivation_rule,
+            f"first_target={first_target}, target={str(target)[:160]}, "
             f"rule_holds={derivation_rule} on {len(alerts)} alerts",
         )
         alert_id = target["alert_id"] if target else ""
@@ -228,7 +242,13 @@ async def run() -> None:
         )
 
         # ---- AL6: bulk dismiss with per-item accounting --------------
-        await harness.send_window(admin, "MTR-ALR-2", faulty)
+        for window_index in range(5):
+            await harness.send_window(
+                admin,
+                "MTR-ALR-2",
+                faulty,
+                start_seq=window_index * harness.FRAMES_PER_WINDOW,
+            )
         r_two = await client.get("/api/v2/alerts")
         ids = [
             a["alert_id"] for a in (r_two.json().get("alerts") or [])
@@ -258,7 +278,12 @@ async def run() -> None:
             (r["motor_id"], r["alert_key"])
             for r in repo.alert_dismissal_rows
         }
-        await harness.send_window(admin, "MTR-ALR", healthy)
+        await harness.send_window(
+            admin,
+            "MTR-ALR",
+            healthy,
+            start_seq=5 * harness.FRAMES_PER_WINDOW,
+        )
         r_chg = await client.get("/api/v2/alerts")
         chg_alerts = r_chg.json().get("alerts") or []
         alr_now = next(
@@ -273,16 +298,20 @@ async def run() -> None:
             (r["motor_id"], r["alert_key"])
             for r in repo.alert_dismissal_rows
         } <= rows_before
-        await harness.send_window(admin, "MTR-ALR", faulty)
+        await harness.send_window(
+            admin,
+            "MTR-ALR",
+            faulty,
+            start_seq=6 * harness.FRAMES_PER_WINDOW,
+        )
         r_re = await client.get("/api/v2/alerts")
         re_ids = [
             a.get("alert_id") for a in (r_re.json().get("alerts") or [])
         ]
         check(
-            "AL7 dismissal auto-expires (condition changed -> forgotten; "
-            "re-trigger alerts again)",
-            alr_now is not None
-            and alr_now.get("alert_key") != "BEARING_OUTER_RACE"
+            "AL7 dismissal auto-expires (unconfirmed condition -> forgotten; "
+            "confirmed re-trigger alerts again)",
+            alr_now is None
             and len(alr_rows) == 0
             and others_preserved
             and "MTR-ALR:BEARING_OUTER_RACE" in re_ids,

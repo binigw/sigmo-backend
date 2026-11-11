@@ -97,6 +97,7 @@ class SigmoRepository:
         predicted_class: str | None = None,
         model_confidence: float | None = None,
         model_version: str | None = None,
+        fault_confirmed: bool = False,
         cadence_status: str | None = None,
     ) -> bool:
         """Persist one feature row if the adaptive cadence allows it.
@@ -136,9 +137,11 @@ class SigmoRepository:
                     rotor_sideband_db_a, rotor_sideband_db_b, rotor_sideband_db_c,
                     envelope_peak_hz_a, envelope_peak_hz_b, envelope_peak_hz_c,
                     unbalance_percent, zscore_max,
-                    predicted_class, model_confidence, model_version
+                    predicted_class, model_confidence, model_version,
+                    fault_confirmed
                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
-                          $15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
+                          $15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,
+                          $28)
                 """,
                 motor_id, now, status, features.mean_fundamental_hz,
                 pa.rms_a, pb.rms_a, pc.rms_a,
@@ -150,6 +153,7 @@ class SigmoRepository:
                 pa.envelope_peak_hz, pb.envelope_peak_hz, pc.envelope_peak_hz,
                 features.current_unbalance_percent, zscore_max,
                 predicted_class, model_confidence, model_version,
+                bool(fault_confirmed),
             )
         if not bypass_cadence:
             self._last_logged[motor_id] = now
@@ -168,6 +172,7 @@ class SigmoRepository:
         absolute_threshold_breached: bool,
         trend_confirmed: bool,
         spectral_evidence: dict[str, Any],
+        detected_at: datetime | None = None,
     ) -> int:
         """Insert a fault record; the DB computes four_signal_confirmed."""
         if not 1 <= urgency_stage <= 4:
@@ -181,13 +186,14 @@ class SigmoRepository:
                 INSERT INTO fault_logs (
                     motor_id, taxonomy_code, urgency_stage, model_confidence,
                     population_sigma, absolute_threshold_breached,
-                    trend_confirmed, spectral_evidence
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb)
+                    trend_confirmed, spectral_evidence, detected_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)
                 RETURNING id
                 """,
                 motor_id, taxonomy_code, urgency_stage, model_confidence,
                 population_sigma, absolute_threshold_breached,
                 trend_confirmed, json.dumps(spectral_evidence),
+                detected_at or datetime.now(timezone.utc),
             )
         return int(row["id"])
 
@@ -431,6 +437,7 @@ class SigmoRepository:
                     thd_percent_a, thd_percent_b, thd_percent_c,
                     unbalance_percent, zscore_max,
                     predicted_class, model_confidence, model_version,
+                    fault_confirmed,
                     envelope_peak_hz_a, envelope_peak_hz_b,
                     envelope_peak_hz_c,
                     rotor_sideband_db_a, rotor_sideband_db_b,
@@ -467,7 +474,8 @@ class SigmoRepository:
                        envelope_peak_hz_a, envelope_peak_hz_b,
                        envelope_peak_hz_c,
                        unbalance_percent, zscore_max,
-                       predicted_class, model_confidence, model_version
+                       predicted_class, model_confidence, model_version,
+                       fault_confirmed
                 FROM telemetry_features
                 WHERE motor_id = $1 AND status <> 'INRUSH_SUPPRESSED'
                 ORDER BY recorded_at DESC
@@ -517,7 +525,8 @@ class SigmoRepository:
                        rotor_sideband_db_a, rotor_sideband_db_b,
                        rotor_sideband_db_c,
                        unbalance_percent, zscore_max,
-                       predicted_class, model_confidence, model_version
+                       predicted_class, model_confidence, model_version,
+                       fault_confirmed
                 FROM telemetry_features
                 WHERE motor_id = $1 AND status <> 'INRUSH_SUPPRESSED'
                   AND recorded_at >= now() - make_interval(hours => $2)

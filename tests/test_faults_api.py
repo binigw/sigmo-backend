@@ -5,15 +5,12 @@ Drives the real ASGI app over HTTP with the same physically-modeled
 waveforms and capture-repository harness as the ingestion suite.
 
 Test matrix:
-  F1: fault episode row is written on a fault verdict — taxonomy code
-      format, urgency stage bounds, Section 11.6 signals recorded,
-      spectral evidence keys, model version
+  F1: first fault vote cannot open an episode; a stable five-window
+      history can — taxonomy, Section 11.6 signals and evidence verified
   F2: episode dedup — a second window of the SAME ongoing episode
       never duplicates the row
-  F3: gate-HEALTHY fault verdict still logs an episode — with
-      absolute_threshold_breached / four_signal_confirmed honestly
-      False (unconfirmed); mechanical faults never breach the
-      electrical gates
+  F3: a gate-HEALTHY fault waits for stable temporal confirmation;
+      electrical-threshold and four-signal fields remain honestly False
   F4: GET /api/v2/faults — shape, newest-first ordering, motor filter,
       honest returned accounting
   F5: auth matrix — no key 401, device scope 403, dashboard reads
@@ -81,8 +78,23 @@ async def run() -> None:
         faulty = harness.three_phase_window((10.0, 10.0, 8.8), thd_frac=0.07)
         healthy = harness.three_phase_window((10.0, 10.0, 10.0))
 
-        # ---- F1: fault episode written on the fault verdict ---------
-        await harness.send_window(admin, "MTR-FLOG", faulty)
+        # ---- F1: confirmation gate, then one fault episode ----------
+        await harness.send_window(admin, "MTR-FLOG", faulty, start_seq=0)
+        first_rows = [
+            r for r in repo.fault_rows if r["motor_id"] == "MTR-FLOG"
+        ]
+        check(
+            "F1a first classifier window cannot open a fault episode",
+            first_rows == [],
+            f"rows_after_first={len(first_rows)}",
+        )
+        for window_index in range(1, 5):
+            await harness.send_window(
+                admin,
+                "MTR-FLOG",
+                faulty,
+                start_seq=window_index * harness.FRAMES_PER_WINDOW,
+            )
         flog_rows = [r for r in repo.fault_rows if r["motor_id"] == "MTR-FLOG"]
         row = flog_rows[0] if flog_rows else {}
         ev = row.get("spectral_evidence") or {}
@@ -110,7 +122,12 @@ async def run() -> None:
         repo._last_logged["MTR-FLOG"] = (
             datetime.now(timezone.utc) - timedelta(minutes=35)
         )
-        await harness.send_window(admin, "MTR-FLOG", faulty)
+        await harness.send_window(
+            admin,
+            "MTR-FLOG",
+            faulty,
+            start_seq=5 * harness.FRAMES_PER_WINDOW,
+        )
         flog_rows = [r for r in repo.fault_rows if r["motor_id"] == "MTR-FLOG"]
         check(
             "F2 episode dedup (second faulty window, same code -> 1 row)",
@@ -118,26 +135,36 @@ async def run() -> None:
             f"rows={len(flog_rows)}",
         )
 
-        # ---- F3: gate-HEALTHY fault verdict logs an UNCONFIRMED row --
-        # The field scenario behind the sync fix: mechanical faults
-        # (bearing, rotor) do NOT breach the electrical gates, so the
-        # classifier verdict arrives with gate status HEALTHY. The
-        # episode must STILL be written (it is a real detection) while
-        # the Section 11.6 signals record the missing gate evidence
-        # honestly: absolute_threshold_breached False and
-        # four_signal_confirmed False (unconfirmed episode).
-        await harness.send_window(admin, "MTR-FLOG-OK", healthy)
+        # ---- F3: temporal confirmation permits gate-HEALTHY episode --
+        # Mechanical signatures need not breach electrical thresholds.
+        # They still cannot open an episode on one vote; five stable votes
+        # satisfy the independent temporal branch of the mandatory gate.
+        await harness.send_window(
+            admin, "MTR-FLOG-OK", healthy, start_seq=0
+        )
+        unconfirmed_rows = [
+            r for r in repo.fault_rows if r["motor_id"] == "MTR-FLOG-OK"
+        ]
+        for window_index in range(1, 5):
+            await harness.send_window(
+                admin,
+                "MTR-FLOG-OK",
+                healthy,
+                start_seq=window_index * harness.FRAMES_PER_WINDOW,
+            )
         ok_rows = [
             r for r in repo.fault_rows if r["motor_id"] == "MTR-FLOG-OK"
         ]
         f3_row = ok_rows[0] if ok_rows else {}
         check(
-            "F3 gate-HEALTHY fault verdict logs an UNCONFIRMED episode",
-            len(ok_rows) == 1
+            "F3 gate-HEALTHY fault waits for stable temporal confirmation",
+            unconfirmed_rows == []
+            and len(ok_rows) == 1
             and f3_row.get("absolute_threshold_breached") is False
+            and f3_row.get("trend_confirmed") is True
             and f3_row.get("four_signal_confirmed") is False
             and bool(TAXONOMY_RE.match(f3_row.get("taxonomy_code", ""))),
-            f"rows={len(ok_rows)}, abs="
+            f"before={len(unconfirmed_rows)}, rows={len(ok_rows)}, abs="
             f"{f3_row.get('absolute_threshold_breached')}, code="
             f"{f3_row.get('taxonomy_code')}",
         )

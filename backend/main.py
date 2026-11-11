@@ -232,6 +232,12 @@ async def health() -> HealthResponse:
         service="sigmo-v2-backend",
         database_connected=service.database_connected,
         offline_buffer_depth=service.offline_buffer_depth,
+        offline_buffer_buffered_total=service.offline_buffer_buffered_total,
+        offline_buffer_flushed_total=service.offline_buffer_flushed_total,
+        offline_buffer_evicted_total=service.offline_buffer_evicted_total,
+        offline_buffer_permanent_drops_total=(
+            service.offline_buffer_permanent_drops_total
+        ),
         motors_streaming=service.motors_streaming,
     )
 

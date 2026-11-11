@@ -8,7 +8,8 @@ Raw arrays are validated here, processed in RAM, and never persisted
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+import math
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -37,12 +38,21 @@ class TelemetryFrame(BaseModel):
     @field_validator("sampling_rate_hz")
     @classmethod
     def _validate_rate(cls, v: float) -> float:
+        if not math.isfinite(v):
+            raise ValueError("sampling_rate_hz must be finite")
         if abs(v - DSP.sampling_rate_hz) > 1.0:
             raise ValueError(
                 f"sampling_rate_hz must be {DSP.sampling_rate_hz} Hz "
                 f"(ESP32 I2S DMA contract), got {v}"
             )
         return v
+
+    @field_validator("captured_at")
+    @classmethod
+    def _validate_captured_at(cls, v: datetime) -> datetime:
+        if v.tzinfo is None or v.utcoffset() is None:
+            raise ValueError("captured_at must include a UTC offset")
+        return v.astimezone(timezone.utc)
 
     @model_validator(mode="after")
     def _validate_arrays(self) -> "TelemetryFrame":
@@ -54,10 +64,12 @@ class TelemetryFrame(BaseModel):
             raise ValueError(
                 f"Frame length must be one of {DSP.frame_lengths}, got {n}"
             )
+        # Every sample is validated.  Checking only edge values permits a
+        # NaN/Inf in the middle of a 2,048-point DMA frame to poison the DSP
+        # window while still passing the API contract.
         for name, arr in (("i_a", self.i_a), ("i_b", self.i_b), ("i_c", self.i_c)):
-            for x in (arr[0], arr[-1]):
-                if x != x or x in (float("inf"), float("-inf")):
-                    raise ValueError(f"{name} contains non-finite samples")
+            if any(not math.isfinite(x) for x in arr):
+                raise ValueError(f"{name} contains non-finite samples")
         return self
 
 
@@ -99,6 +111,8 @@ class WindowAnalysis(BaseModel):
     probabilities: dict[str, float] | None = None
     temporal_aggregation: dict[str, object] | None = None
     model_version: str | None = None
+    fault_confirmed: bool = False
+    confirmation_reason: str | None = None
 
 
 class HealthResponse(BaseModel):
@@ -107,6 +121,10 @@ class HealthResponse(BaseModel):
     service: str
     database_connected: bool
     offline_buffer_depth: int
+    offline_buffer_buffered_total: int = Field(default=0, ge=0)
+    offline_buffer_flushed_total: int = Field(default=0, ge=0)
+    offline_buffer_evicted_total: int = Field(default=0, ge=0)
+    offline_buffer_permanent_drops_total: int = Field(default=0, ge=0)
     motors_streaming: int
 
 

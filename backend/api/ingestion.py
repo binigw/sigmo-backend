@@ -82,6 +82,12 @@ from .schemas import (
 logger = logging.getLogger("sigmo.ingestion")
 
 OFFLINE_BUFFER_MAX_ROWS = 5_000  # ~1 MB of feature rows; bounded by design
+# One-of-one is not temporal evidence.  A stable class needs a complete
+# five-window vote history unless the independent physical/model signals
+# below satisfy the explicit multi-signal rule.
+TEMPORAL_CONFIRMATION_MIN_WINDOWS = 5
+MULTI_SIGNAL_MIN_CONFIDENCE = 0.70
+MULTI_SIGNAL_MIN_ZSCORE = 5.0
 
 
 @dataclass
@@ -96,6 +102,7 @@ class _BufferedRow:
     predicted_class: str | None = None
     model_confidence: float | None = None
     model_version: str | None = None
+    fault_confirmed: bool = False
 
 
 @dataclass
@@ -117,6 +124,8 @@ class _LiveVerdict:
     fft_peak_hz: list[float]
     sideband_50hz_db: list[float]
     crest_factor_max: float
+    fault_confirmed: bool
+    confirmation_reason: str | None
 
 
 def _analyze_window(
@@ -135,7 +144,7 @@ def _analyze_window(
 
 
 class _WindowAccumulator:
-    """Per-motor RAM accumulator building 32,768-sample analysis windows.
+    """Per-device/per-motor RAM accumulator building analysis windows.
 
     Frames must arrive with increasing sequence numbers; a sequence gap
     (dropped frame) resets the window to prevent stitching discontinuous
@@ -148,6 +157,8 @@ class _WindowAccumulator:
         self._c: list[np.ndarray] = []
         self._count = 0
         self._last_sequence: int | None = None
+        self._first_captured_at: datetime | None = None
+        self._last_captured_at: datetime | None = None
 
     @property
     def fill_percent(self) -> float:
@@ -162,26 +173,37 @@ class _WindowAccumulator:
             )
             self.reset()
         self._last_sequence = frame.sequence
+        if self._first_captured_at is None:
+            self._first_captured_at = frame.captured_at
+        self._last_captured_at = frame.captured_at
         self._a.append(np.asarray(frame.i_a, dtype=np.float64))
         self._b.append(np.asarray(frame.i_b, dtype=np.float64))
         self._c.append(np.asarray(frame.i_c, dtype=np.float64))
         self._count += len(frame.i_a)
         return self._count >= DSP.analysis_window_samples
 
-    def drain(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Return the completed window and clear all raw data from RAM."""
+    def drain(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, datetime, datetime]:
+        """Return one window plus its authoritative capture-time bounds."""
         n = DSP.analysis_window_samples
+        if self._first_captured_at is None or self._last_captured_at is None:
+            raise RuntimeError("Cannot drain an accumulator without capture timestamps")
         i_a = np.concatenate(self._a)[:n]
         i_b = np.concatenate(self._b)[:n]
         i_c = np.concatenate(self._c)[:n]
+        first_captured_at = self._first_captured_at
+        last_captured_at = self._last_captured_at
         self.reset()
-        return i_a, i_b, i_c
+        return i_a, i_b, i_c, first_captured_at, last_captured_at
 
     def reset(self) -> None:
         self._a.clear()
         self._b.clear()
         self._c.clear()
         self._count = 0
+        self._first_captured_at = None
+        self._last_captured_at = None
 
 
 class IngestionService:
@@ -189,9 +211,16 @@ class IngestionService:
 
     def __init__(self, repository: SigmoRepository) -> None:
         self._repo = repository
-        self._accumulators: dict[str, _WindowAccumulator] = {}
+        # A device is part of stream identity.  Two physical nodes assigned
+        # the same motor must never contribute samples to one DSP window.
+        self._accumulators: dict[tuple[str, str], _WindowAccumulator] = {}
         self._baseline_cache: dict[str, dict[str, tuple[float, float, float]]] = {}
         self._offline_buffer: deque[_BufferedRow] = deque(maxlen=OFFLINE_BUFFER_MAX_ROWS)
+        self._offline_buffered_total = 0
+        self._offline_flushed_total = 0
+        self._offline_evicted_total = 0
+        self._offline_permanent_drops_total = 0
+        self._persisted_fault_states: dict[str, str] = {}
         self._lock = asyncio.Lock()
         self.database_connected = False
         # v6c production runtime (Phase 4): loads the registry's ACTIVE
@@ -226,8 +255,41 @@ class IngestionService:
         return len(self._offline_buffer)
 
     @property
+    def offline_buffer_buffered_total(self) -> int:
+        return self._offline_buffered_total
+
+    @property
+    def offline_buffer_flushed_total(self) -> int:
+        return self._offline_flushed_total
+
+    @property
+    def offline_buffer_evicted_total(self) -> int:
+        return self._offline_evicted_total
+
+    @property
+    def offline_buffer_permanent_drops_total(self) -> int:
+        return self._offline_permanent_drops_total
+
+    @property
     def motors_streaming(self) -> int:
-        return len(self._accumulators)
+        # Preserve the API meaning: count distinct motors, not streams.
+        return len({motor_id for _device_id, motor_id in self._accumulators})
+
+    def _buffer_offline(self, row: _BufferedRow) -> None:
+        """Append with explicit loss accounting for bounded-buffer eviction."""
+        capacity = self._offline_buffer.maxlen
+        if capacity is not None and len(self._offline_buffer) >= capacity:
+            evicted = self._offline_buffer[0]
+            self._offline_evicted_total += 1
+            logger.error(
+                "Offline buffer full; permanently evicting oldest row for "
+                "motor %s captured %s (evicted_total=%d)",
+                evicted.motor_id,
+                evicted.recorded_at.isoformat(),
+                self._offline_evicted_total,
+            )
+        self._offline_buffer.append(row)
+        self._offline_buffered_total += 1
 
     async def _baseline_for(self, motor_id: str) -> dict[str, tuple[float, float, float]]:
         """Fetch and cache the personalized baseline; empty dict when the
@@ -251,13 +313,13 @@ class IngestionService:
         motor_id: str,
         features: ThreePhaseFeatures,
         gating: GatingResult,
+        recorded_at: datetime,
         verdict: dict[str, object] | None = None,
     ) -> tuple[bool, bool]:
-        """Persist a feature row; on failure, buffer it in RAM.
+        """Persist a feature row at the node's authoritative capture time.
 
         Returns (persisted, buffered_offline).
         """
-        now = datetime.now(timezone.utc)
         predicted_class = (
             str(verdict["predicted_class"]) if verdict is not None else None
         )
@@ -267,6 +329,12 @@ class IngestionService:
         model_version = (
             str(verdict["model_version"]) if verdict is not None else None
         )
+        confirmation = (
+            verdict.get("fault_confirmation") if verdict is not None else None
+        )
+        fault_confirmed = bool(
+            isinstance(confirmation, dict) and confirmation.get("confirmed")
+        )
         # Section 10 escalation: 1-minute logging whenever an early
         # Stage 2+ anomaly is detected — the novelty gate tripping
         # (status ANOMALY) OR a non-HEALTHY v6c classifier verdict,
@@ -275,23 +343,40 @@ class IngestionService:
         cadence_status = gating.status
         if verdict is not None and str(verdict.get("predicted_class")) != "HEALTHY":
             cadence_status = "ANOMALY"
+        # A newly confirmed fault is a state transition, not a routine
+        # cadence sample: persist it immediately once. Repeated windows of
+        # the same confirmed class return to the one-minute cadence.
+        force_confirmation_write = bool(
+            fault_confirmed
+            and predicted_class is not None
+            and self._persisted_fault_states.get(motor_id) != predicted_class
+        )
         try:
             await self._flush_offline_buffer()
             written = await self._repo.log_telemetry(
                 motor_id, features, gating.status, gating.zscore_max,
+                recorded_at=recorded_at,
+                bypass_cadence=force_confirmation_write,
                 predicted_class=predicted_class,
                 model_confidence=model_confidence,
                 model_version=model_version,
+                fault_confirmed=fault_confirmed,
                 cadence_status=cadence_status,
             )
+            if written:
+                if fault_confirmed and predicted_class is not None:
+                    self._persisted_fault_states[motor_id] = predicted_class
+                elif predicted_class == "HEALTHY":
+                    self._persisted_fault_states.pop(motor_id, None)
             self.database_connected = True
             return written, False
         except Exception as exc:
             self.database_connected = False
-            self._offline_buffer.append(
+            self._buffer_offline(
                 _BufferedRow(
-                    motor_id, features, gating.status, gating.zscore_max, now,
-                    predicted_class, model_confidence, model_version,
+                    motor_id, features, gating.status, gating.zscore_max,
+                    recorded_at, predicted_class, model_confidence, model_version,
+                    fault_confirmed,
                 )
             )
             logger.error(
@@ -323,6 +408,7 @@ class IngestionService:
                     predicted_class=row.predicted_class,
                     model_confidence=row.model_confidence,
                     model_version=row.model_version,
+                    fault_confirmed=row.fault_confirmed,
                 )
             except asyncpg.ForeignKeyViolationError:
                 logger.error(
@@ -332,8 +418,10 @@ class IngestionService:
                     row.motor_id, row.recorded_at.isoformat(),
                 )
                 self._offline_buffer.popleft()
+                self._offline_permanent_drops_total += 1
                 continue
             self._offline_buffer.popleft()
+            self._offline_flushed_total += 1
 
     async def _motor_known(self, motor_id: str) -> bool:
         """True when the motor is commissioned in the asset registry.
@@ -354,19 +442,76 @@ class IngestionService:
             return True
         return False
 
+    @staticmethod
+    def _fault_confirmation(
+        gating: GatingResult,
+        verdict: dict[str, object],
+    ) -> dict[str, object]:
+        """Evaluate the mandatory pre-alert/pre-episode confirmation gate.
+
+        A classifier's first vote is diagnostic evidence, not an active
+        fault.  Confirmation requires either a complete stable five-window
+        class history or the explicit Section 11.6 multi-signal conjunction
+        (stable class, >5 population sigma, an absolute threshold breach,
+        and >70% model confidence).
+        """
+        predicted = str(verdict.get("predicted_class", ""))
+        aggregation = verdict.get("temporal_aggregation")
+        aggregation = aggregation if isinstance(aggregation, dict) else {}
+        windows_seen_raw = aggregation.get(
+            "windows_buffered", aggregation.get("windows_seen", 0)
+        )
+        try:
+            windows_seen = int(windows_seen_raw)
+        except (TypeError, ValueError):
+            windows_seen = 0
+        class_consistent = bool(
+            aggregation.get("stable")
+            and aggregation.get("aggregated_class") == predicted
+        )
+        confidence = float(verdict.get("confidence", 0.0))
+        temporal_confirmed = bool(
+            predicted != "HEALTHY"
+            and class_consistent
+            and windows_seen >= TEMPORAL_CONFIRMATION_MIN_WINDOWS
+        )
+        multi_signal_confirmed = bool(
+            predicted != "HEALTHY"
+            and class_consistent
+            and float(gating.zscore_max) > MULTI_SIGNAL_MIN_ZSCORE
+            and bool(gating.breaches)
+            and confidence > MULTI_SIGNAL_MIN_CONFIDENCE
+        )
+        if temporal_confirmed:
+            reason: str | None = "stable_temporal_history"
+        elif multi_signal_confirmed:
+            reason = "explicit_multi_signal"
+        else:
+            reason = None
+        return {
+            "confirmed": temporal_confirmed or multi_signal_confirmed,
+            "reason": reason,
+            "temporal_confirmed": temporal_confirmed,
+            "multi_signal_confirmed": multi_signal_confirmed,
+            "class_consistent": class_consistent,
+            "windows_seen": windows_seen,
+            "required_temporal_windows": TEMPORAL_CONFIRMATION_MIN_WINDOWS,
+        }
+
     async def _log_fault_episode(
         self,
         motor_id: str,
         features: ThreePhaseFeatures,
         gating: GatingResult,
         verdict: dict[str, object],
+        detected_at: datetime,
     ) -> None:
         """Persist one fault episode row (Section 10 permanent retention).
 
         Episode trigger: a non-HEALTHY classifier verdict on a
-        steady-state window (gate evidence — including a HEALTHY gate —
-        is recorded verbatim in the Section 11.6 signals, and
-        four_signal_confirmed stays the anti-false-positive gate).
+        steady-state window only after the mandatory confirmation gate.
+        Gate evidence — including a HEALTHY deterministic gate — is
+        recorded verbatim in the Section 11.6 signals.
         Episode dedup: the
         newest existing row of this motor is probed first — an ONGOING
         episode (same taxonomy code, unresolved) never duplicates; only
@@ -376,6 +521,12 @@ class IngestionService:
         write failure (e.g. mid-outage) is logged and swallowed —
         telemetry ingestion must never be blocked by the audit trail.
         """
+        confirmation = verdict.get("fault_confirmation")
+        if not isinstance(confirmation, dict):
+            confirmation = self._fault_confirmation(gating, verdict)
+        if not bool(confirmation.get("confirmed")):
+            return
+
         predicted = str(verdict["predicted_class"])
         confidence = float(verdict["confidence"])
         zscore = float(gating.zscore_max)
@@ -406,6 +557,7 @@ class IngestionService:
                 population_sigma=zscore,
                 absolute_threshold_breached=absolute_breach,
                 trend_confirmed=trend_confirmed,
+                detected_at=detected_at,
                 spectral_evidence={
                     "fundamental_hz": features.mean_fundamental_hz,
                     "thd_percent_max": max(
@@ -468,12 +620,19 @@ class IngestionService:
             )
 
         async with self._lock:
-            acc = self._accumulators.setdefault(frame.motor_id, _WindowAccumulator())
+            stream_key = (frame.device_id, frame.motor_id)
+            acc = self._accumulators.setdefault(stream_key, _WindowAccumulator())
             window_ready = acc.add(frame)
             fill = acc.fill_percent
             if not window_ready:
                 return fill, None
-            i_a, i_b, i_c = acc.drain()  # raw arrays leave the accumulator
+            (
+                i_a,
+                i_b,
+                i_c,
+                window_captured_at,
+                window_last_frame_at,
+            ) = acc.drain()  # raw arrays leave the accumulator
 
         # Heavy DSP off the event loop; raw arrays are RAM-local to this
         # call. One threaded pass produces BOTH the gating features and
@@ -491,16 +650,42 @@ class IngestionService:
         # startup transients are never classified (same exclusion the
         # Section 14.2.2 RUL protocol applies to the HI series).
         verdict: dict[str, object] | None = None
+        fault_confirmed = False
+        confirmation_reason: str | None = None
         if self._runtime is not None and gating.status != "INRUSH_SUPPRESSED":
-            verdict = self._runtime.classify_temporal(frame.motor_id, ml_features)
+            # The model's vote buffer uses the same physical stream identity
+            # as the raw accumulator; shared motor IDs do not merge devices.
+            temporal_stream_id = f"{frame.device_id}\x1f{frame.motor_id}"
+            verdict = self._runtime.classify_temporal(
+                temporal_stream_id, ml_features
+            )
+            confirmation = self._fault_confirmation(gating, verdict)
+            fault_confirmed = bool(confirmation["confirmed"])
+            reason_value = confirmation.get("reason")
+            confirmation_reason = (
+                str(reason_value) if reason_value is not None else None
+            )
+            verdict["fault_confirmation"] = confirmation
+            aggregation = verdict.get("temporal_aggregation")
+            aggregation = dict(aggregation) if isinstance(aggregation, dict) else {}
+            aggregation["fault_confirmation"] = confirmation
+            verdict["temporal_aggregation"] = aggregation
 
+        # Persist the raw classifier output for diagnostics together with
+        # its explicit fault_confirmed bit. Read paths and alerts use that
+        # bit, so an unconfirmed non-HEALTHY prediction cannot become active
+        # fault state after a service restart.
         persisted, buffered = await self._persist(
-            frame.motor_id, features, gating, verdict
+            frame.motor_id,
+            features,
+            gating,
+            window_captured_at,
+            verdict,
         )
 
         analysis = WindowAnalysis(
             motor_id=frame.motor_id,
-            window_completed_at=datetime.now(timezone.utc),
+            window_completed_at=window_last_frame_at,
             status=gating.status,  # type: ignore[arg-type]
             fundamental_hz=features.mean_fundamental_hz,
             rms_a=features.phase_a.rms_a,
@@ -542,9 +727,11 @@ class IngestionService:
             model_version=(
                 str(verdict["model_version"]) if verdict is not None else None
             ),
+            fault_confirmed=fault_confirmed,
+            confirmation_reason=confirmation_reason,
         )
         if verdict is not None:
-            self._live_verdicts[frame.motor_id] = _LiveVerdict(
+            candidate_live = _LiveVerdict(
                 analyzed_at=analysis.window_completed_at,
                 status=gating.status,
                 dominant_fault=analysis.dominant_fault or "",
@@ -553,7 +740,7 @@ class IngestionService:
                 temporal_aggregation=analysis.temporal_aggregation or {},
                 model_version=analysis.model_version or "",
                 snapshot=MotorSnapshot(
-                    recorded_at=analysis.window_completed_at,
+                    recorded_at=window_captured_at,
                     status=gating.status,  # type: ignore[arg-type]
                     fundamental_hz=analysis.fundamental_hz,
                     rms_a=analysis.rms_a,
@@ -576,20 +763,28 @@ class IngestionService:
                     features.phase_c.rotor_sideband_ratio_db,
                 ],
                 crest_factor_max=analysis.crest_factor_max,
+                fault_confirmed=fault_confirmed,
+                confirmation_reason=confirmation_reason,
             )
-            # Fault episode audit trail (Section 10): one row per NEW
-            # fault episode — any non-HEALTHY classifier verdict opens
-            # the episode. Mechanical faults (bearing outer race, rotor
-            # bars) do NOT breach the electrical gates, so requiring
-            # gate ANOMALY here left real Stage 2 detections invisible
-            # in Fault Logs while the dashboard alerted on them. The
-            # Section 11.6 multi-signal evidence is still recorded
-            # verbatim on every row, and four_signal_confirmed (the
-            # anti-false-positive gate) still requires ALL four signals
-            # — an unconfirmed episode is visible but honestly flagged.
-            if analysis.dominant_fault not in (None, "HEALTHY"):
+            current_live = self._live_verdicts.get(frame.motor_id)
+            if (
+                current_live is None
+                or candidate_live.analyzed_at >= current_live.analyzed_at
+            ):
+                self._live_verdicts[frame.motor_id] = candidate_live
+
+            # Fault episode audit trail: only a stable temporal history or
+            # the explicit multi-signal conjunction may open an episode.
+            if (
+                analysis.dominant_fault not in (None, "HEALTHY")
+                and fault_confirmed
+            ):
                 await self._log_fault_episode(
-                    frame.motor_id, features, gating, verdict
+                    frame.motor_id,
+                    features,
+                    gating,
+                    verdict,
+                    window_captured_at,
                 )
         logger.info(
             "Window analyzed motor=%s status=%s fund=%.2fHz thd=%.2f%% unb=%.2f%%"
@@ -651,7 +846,7 @@ class IngestionService:
             fault = FaultAssessment(
                 dominant_fault=live.dominant_fault,
                 confidence=live.confidence,
-                is_fault=live.dominant_fault != "HEALTHY",
+                is_fault=live.fault_confirmed,
                 probabilities=live.probabilities,
                 temporal_aggregation=live.temporal_aggregation,
                 model_version=live.model_version,
@@ -689,7 +884,7 @@ class IngestionService:
                 fault = FaultAssessment(
                     dominant_fault=str(db_row["predicted_class"]),
                     confidence=float(db_row["model_confidence"] or 0.0),
-                    is_fault=str(db_row["predicted_class"]) != "HEALTHY",
+                    is_fault=bool(db_row.get("fault_confirmed", False)),
                     probabilities={},  # not persisted by cadence design
                     temporal_aggregation=None,
                     model_version=str(db_row["model_version"] or ""),
@@ -763,6 +958,7 @@ class IngestionService:
                 "zscore_max": live.snapshot.zscore_max,
                 "predicted_class": live.dominant_fault,
                 "model_confidence": live.confidence,
+                "fault_confirmed": live.fault_confirmed,
                 "thd_percent_max": live.snapshot.thd_percent_max,
                 "unbalance_percent": (
                     live.snapshot.current_unbalance_percent
@@ -785,6 +981,7 @@ class IngestionService:
             "zscore_max": float(db_row["zscore_max"]),
             "predicted_class": db_row.get("predicted_class"),
             "model_confidence": db_row.get("model_confidence"),
+            "fault_confirmed": bool(db_row.get("fault_confirmed", False)),
             "thd_percent_max": thd_max,
             "unbalance_percent": float(db_row["unbalance_percent"]),
             "fundamental_hz": float(db_row["fundamental_hz"]),
@@ -818,13 +1015,20 @@ class IngestionService:
         numeric = estimate.rul_days_estimate if (
             estimate is not None and estimate.is_numeric
         ) else None
+        predicted = state.get("predicted_class")
+        active_predicted = (
+            str(predicted)
+            if predicted is not None
+            and (
+                str(predicted) == "HEALTHY"
+                or bool(state.get("fault_confirmed", False))
+            )
+            else None
+        )
         stage = classify_stage(
             zscore_max=float(state["zscore_max"]),
             gating_status=str(state["status"]),
-            predicted_class=(
-                str(state["predicted_class"])
-                if state["predicted_class"] is not None else None
-            ),
+            predicted_class=active_predicted,
             rul_days_numeric=numeric,
             rul_status=(
                 estimate.rul_status.value
@@ -1138,18 +1342,23 @@ class IngestionService:
                 )
             except ValueError:
                 continue
+            predicted = state["predicted_class"]
+            active_predicted = (
+                str(predicted)
+                if predicted is not None
+                and (
+                    str(predicted) == "HEALTHY"
+                    or bool(state.get("fault_confirmed", False))
+                )
+                else None
+            )
             stage = classify_stage(
                 zscore_max=float(state["zscore_max"]),
                 gating_status=str(state["status"]),
-                predicted_class=(
-                    str(state["predicted_class"])
-                    if state["predicted_class"] is not None
-                    else None
-                ),
+                predicted_class=active_predicted,
                 rul_days_numeric=None,
                 rul_status=None,
             )
-            predicted = state["predicted_class"]
             entries.append(
                 MotorOverviewEntry(
                     motor_id=mid,
@@ -1169,9 +1378,7 @@ class IngestionService:
                     ),
                     stage=stage.stage,
                     stage_label=stage.label,
-                    is_fault=(
-                        predicted is not None and str(predicted) != "HEALTHY"
-                    ),
+                    is_fault=bool(state.get("fault_confirmed", False)),
                     thd_percent_max=(
                         float(state["thd_percent_max"])
                         if state.get("thd_percent_max") is not None
@@ -1220,12 +1427,19 @@ class IngestionService:
             zscore_max = float(row["zscore_max"])
             confidence = row.get("model_confidence")
             predicted = row.get("predicted_class")
+            active_predicted = (
+                str(predicted)
+                if predicted is not None
+                and (
+                    str(predicted) == "HEALTHY"
+                    or bool(row.get("fault_confirmed", False))
+                )
+                else None
+            )
             row_stage = classify_stage(
                 zscore_max=zscore_max,
                 gating_status=str(row["status"]),
-                predicted_class=(
-                    str(predicted) if predicted is not None else None
-                ),
+                predicted_class=active_predicted,
                 rul_days_numeric=None,
                 rul_status=None,
             )
@@ -1236,9 +1450,7 @@ class IngestionService:
                     health_percent=assessed_health_percent(
                         zscore_max,
                         stage=row_stage.stage,
-                        predicted_class=(
-                            str(predicted) if predicted is not None else None
-                        ),
+                        predicted_class=active_predicted,
                     ),
                     zscore_max=zscore_max,
                     thd_percent_max=max(
@@ -1384,8 +1596,9 @@ class IngestionService:
                     ),
                     population_sigma=zscore,
                     absolute_threshold_breached=(status == "ANOMALY"),
-                    trend_confirmed=False,
+                    trend_confirmed=True,
                     spectral_evidence=evidence,
+                    detected_at=entry.recorded_at,
                 )
                 written += 1
                 logger.info(
@@ -1452,20 +1665,16 @@ class IngestionService:
     ) -> list[AlertEntry]:
         """Derive the live alert list from a motors overview snapshot.
 
-        Alert rule (the same condition the dashboard badge uses):
-        Stage >= 2 or an active fault verdict. The alert_key is the
-        condition signature — the taxonomy verdict for faults,
-        otherwise STAGE_<n> — so a stage escalation or a different
-        fault re-alerts and a dismissal never outlives its condition.
+        Alert rule: only a confirmation-gated active fault may enter the
+        operator inbox. Stage remains severity context, but a single
+        unconfirmed stage excursion cannot open an alert. The alert key is
+        the taxonomy verdict, so a different confirmed fault re-alerts.
         """
         entries: list[AlertEntry] = []
         for m in overview.motors:
-            if not (m.stage >= 2 or m.is_fault):
+            if not m.is_fault or not m.predicted_class:
                 continue
-            if m.is_fault and m.predicted_class:
-                alert_key = str(m.predicted_class)
-            else:
-                alert_key = f"STAGE_{m.stage}"
+            alert_key = str(m.predicted_class)
             severity = (
                 "critical"
                 if m.stage >= 3

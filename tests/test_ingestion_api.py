@@ -142,6 +142,7 @@ class CaptureRepository(SigmoRepository):
             "predicted_class": latest.get("predicted_class"),
             "model_confidence": latest.get("model_confidence"),
             "model_version": latest.get("model_version"),
+            "fault_confirmed": latest.get("fault_confirmed", False),
         }
 
     async def fetch_telemetry_history(
@@ -183,6 +184,7 @@ class CaptureRepository(SigmoRepository):
                 "predicted_class": r.get("predicted_class"),
                 "model_confidence": r.get("model_confidence"),
                 "model_version": r.get("model_version"),
+                "fault_confirmed": r.get("fault_confirmed", False),
             }
         recent = sorted(
             (r for r in rows if r["recorded_at"] >= cutoff),
@@ -201,6 +203,7 @@ class CaptureRepository(SigmoRepository):
         absolute_threshold_breached: bool,
         trend_confirmed: bool,
         spectral_evidence: dict,
+        detected_at: datetime | None = None,
     ) -> int:
         """Capture the fault_logs wire write; computes the generated
         four_signal_confirmed column exactly as the SQL schema does."""
@@ -219,7 +222,7 @@ class CaptureRepository(SigmoRepository):
         self.fault_rows.append({
             "id": self._fault_seq,
             "motor_id": motor_id,
-            "detected_at": datetime.now(timezone.utc),
+            "detected_at": detected_at or datetime.now(timezone.utc),
             "taxonomy_code": taxonomy_code,
             "urgency_stage": urgency_stage,
             "model_confidence": model_confidence,
@@ -463,6 +466,7 @@ class CaptureRepository(SigmoRepository):
                     "predicted_class": r.get("predicted_class"),
                     "model_confidence": r.get("model_confidence"),
                     "model_version": r.get("model_version"),
+                    "fault_confirmed": r.get("fault_confirmed", False),
                     "envelope_peak_hz_a": r["envelope_peak_hz_a"],
                     "envelope_peak_hz_b": r["envelope_peak_hz_b"],
                     "envelope_peak_hz_c": r["envelope_peak_hz_c"],
@@ -486,6 +490,7 @@ class CaptureRepository(SigmoRepository):
         predicted_class: str | None = None,
         model_confidence: float | None = None,
         model_version: str | None = None,
+        fault_confirmed: bool = False,
         cadence_status: str | None = None,
     ) -> bool:
         # Re-run the REAL validation + cadence logic from the parent class,
@@ -518,6 +523,7 @@ class CaptureRepository(SigmoRepository):
                 "predicted_class": predicted_class,
                 "model_confidence": model_confidence,
                 "model_version": model_version,
+                "fault_confirmed": bool(fault_confirmed),
                 # physical columns needed by fetch_latest_snapshot
                 "fundamental_hz": features.mean_fundamental_hz,
                 "rms_a": features.phase_a.rms_a,
@@ -791,6 +797,10 @@ async def run() -> None:
         check(
             "A7 health endpoint",
             h["service"] == "sigmo-v2-backend" and h["offline_buffer_depth"] == 0
+            and h["offline_buffer_buffered_total"] >= 1
+            and h["offline_buffer_flushed_total"] >= 1
+            and h["offline_buffer_evicted_total"] == 0
+            and h["offline_buffer_permanent_drops_total"] == 0
             and h["motors_streaming"] >= 4,
             f"db={h['database_connected']}, buffer={h['offline_buffer_depth']}, "
             f"motors={h['motors_streaming']}",
@@ -813,9 +823,11 @@ async def run() -> None:
             and m["snapshot_source"] == "live_runtime"
             and fa.get("source") == "live_runtime"
             and fa.get("dominant_fault") in CLASS_NAMES
-            and fa.get("is_fault") is True
+            and fa.get("is_fault") is False
             and len(fa.get("probabilities") or {}) == len(CLASS_NAMES)
             and fa.get("temporal_aggregation", {}).get("windows_buffered") == 1
+            and fa.get("temporal_aggregation", {})
+                .get("fault_confirmation", {}).get("confirmed") is False
             and rul.get("rul_status") == "CALCULATING_INSUFFICIENT_DATA"
             and rul.get("rul_days_estimate") == "Calculating... (Insufficient Data)",
             f"snapshot={m['snapshot_source']}, fault={fa.get('dominant_fault')} "
@@ -971,6 +983,7 @@ async def run() -> None:
             buffered_depth == 1
             and a18["persisted"] and not a18["buffered_offline"]
             and sigmo_main.service.offline_buffer_depth == 0
+            and sigmo_main.service.offline_buffer_permanent_drops_total == 1
             and "MTR-FLUSH-01" in rows18
             and "MTR-UNREG-FK" not in rows18,
             f"buffered={buffered_depth}, persisted={a18['persisted']}, "
@@ -990,7 +1003,7 @@ async def run() -> None:
             and {"MTR-HEALTHY", "MTR-FAULTY", "MTR-OUTAGE",
                  "MTR-FLUSH-01"}.issubset(set(ov_by_id))
             and entry.get("stage") == 2
-            and entry.get("is_fault") is True
+            and entry.get("is_fault") is False
             and entry.get("predicted_class") in CLASS_NAMES
             and isinstance(entry.get("health_percent"), (int, float))
             and entry.get("source") in ("live_runtime", "supabase"),
