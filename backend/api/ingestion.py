@@ -46,8 +46,8 @@ from ..analysis.staging import (
     motor_health_percent,
     assessed_health_percent,
 )
-from ..config import DSP
-from ..db.repository import SigmoRepository
+from ..config import DB, DSP
+from ..db.repository import DatabaseSchemaNotReady, SigmoRepository
 from ..dsp.pipeline import ThreePhaseFeatures, analyze_three_phase
 from ..ml.features import extract_window_features
 from ..ml.inference import ModelRuntime
@@ -82,12 +82,22 @@ from .schemas import (
 logger = logging.getLogger("sigmo.ingestion")
 
 OFFLINE_BUFFER_MAX_ROWS = 5_000  # ~1 MB of feature rows; bounded by design
-# One-of-one is not temporal evidence.  A stable class needs a complete
-# five-window vote history unless the independent physical/model signals
-# below satisfy the explicit multi-signal rule.
+# One-of-one is not temporal evidence. A complete five-window vote history
+# is mandatory and cannot be bypassed by any single statistical/model signal.
 TEMPORAL_CONFIRMATION_MIN_WINDOWS = 5
 MULTI_SIGNAL_MIN_CONFIDENCE = 0.70
 MULTI_SIGNAL_MIN_ZSCORE = 5.0
+DATABASE_HEALTH_TIMEOUT_S = 3.0
+
+
+@dataclass(frozen=True)
+class DatabaseHealth:
+    """Credential-safe result of a real database readiness probe."""
+
+    configured: bool
+    connected: bool
+    status: str  # connected | unconfigured | unreachable | schema_unready
+    error_code: str | None = None
 
 
 @dataclass
@@ -103,6 +113,8 @@ class _BufferedRow:
     model_confidence: float | None = None
     model_version: str | None = None
     fault_confirmed: bool = False
+    isolation_novelty: bool | None = None
+    fault_confirmation: dict[str, object] | None = None
 
 
 @dataclass
@@ -250,6 +262,67 @@ class IngestionService:
     def model_version(self) -> str | None:
         return self._runtime.version if self._runtime is not None else None
 
+    async def check_database_health(self) -> DatabaseHealth:
+        """Probe Supabase now; never infer readiness from a stale boolean.
+
+        The response exposes only stable error codes—not DSNs, hostnames or
+        driver exception text. Full exceptions remain in server logs for
+        operators. Store-and-forward ingestion remains available during an
+        outage, but the health endpoint reports the outage explicitly.
+        """
+        if not DB.dsn:
+            self.database_connected = False
+            return DatabaseHealth(
+                configured=False,
+                connected=False,
+                status="unconfigured",
+                error_code="database_url_missing",
+            )
+        try:
+            await asyncio.wait_for(
+                self._repo.healthcheck(),
+                timeout=DATABASE_HEALTH_TIMEOUT_S,
+            )
+        except TimeoutError:
+            self.database_connected = False
+            logger.error("Supabase health probe timed out")
+            return DatabaseHealth(
+                configured=True,
+                connected=False,
+                status="unreachable",
+                error_code="database_ping_timeout",
+            )
+        except DatabaseSchemaNotReady:
+            self.database_connected = False
+            logger.error("Supabase schema readiness probe failed")
+            return DatabaseHealth(
+                configured=True,
+                connected=False,
+                status="schema_unready",
+                error_code="database_schema_unready",
+            )
+        except Exception as exc:
+            self.database_connected = False
+            # Do not interpolate driver messages: some clients include a DSN
+            # or host/user detail. Exception class is sufficient for server
+            # diagnostics; the API receives only the stable code below.
+            logger.error(
+                "Supabase health probe failed (%s)", type(exc).__name__
+            )
+            return DatabaseHealth(
+                configured=True,
+                connected=False,
+                status="unreachable",
+                error_code="database_ping_failed",
+            )
+        self.database_connected = True
+        return DatabaseHealth(
+            configured=True,
+            connected=True,
+            status="connected",
+            error_code=None,
+        )
+
     @property
     def offline_buffer_depth(self) -> int:
         return len(self._offline_buffer)
@@ -332,16 +405,29 @@ class IngestionService:
         confirmation = (
             verdict.get("fault_confirmation") if verdict is not None else None
         )
-        fault_confirmed = bool(
-            isinstance(confirmation, dict) and confirmation.get("confirmed")
+        confirmation_dict = (
+            dict(confirmation) if isinstance(confirmation, dict) else None
         )
-        # Section 10 escalation: 1-minute logging whenever an early
-        # Stage 2+ anomaly is detected — the novelty gate tripping
-        # (status ANOMALY) OR a non-HEALTHY v6c classifier verdict,
-        # whichever fires first. The persisted status column keeps the
-        # honest gate status; only the cadence uses this escalation.
+        fault_confirmed = bool(
+            confirmation_dict is not None and confirmation_dict.get("confirmed")
+        )
+        isolation = verdict.get("isolation_forest") if verdict is not None else None
+        isolation = isolation if isinstance(isolation, dict) else {}
+        isolation_novelty = (
+            bool(isolation.get("novelty")) if isolation.get("evaluated") else None
+        )
+        # Section 10 escalation: 1-minute logging whenever the live Isolation
+        # Forest trips OR the classifier emits a non-HEALTHY diagnostic vote.
+        # Neither condition alone creates an alert; the persisted status keeps
+        # the deterministic absolute/z-score gate status.
         cadence_status = gating.status
-        if verdict is not None and str(verdict.get("predicted_class")) != "HEALTHY":
+        if (
+            isolation_novelty is True
+            or (
+                verdict is not None
+                and str(verdict.get("predicted_class")) != "HEALTHY"
+            )
+        ):
             cadence_status = "ANOMALY"
         # A newly confirmed fault is a state transition, not a routine
         # cadence sample: persist it immediately once. Repeated windows of
@@ -361,6 +447,8 @@ class IngestionService:
                 model_confidence=model_confidence,
                 model_version=model_version,
                 fault_confirmed=fault_confirmed,
+                isolation_novelty=isolation_novelty,
+                fault_confirmation=confirmation_dict,
                 cadence_status=cadence_status,
             )
             if written:
@@ -374,9 +462,17 @@ class IngestionService:
             self.database_connected = False
             self._buffer_offline(
                 _BufferedRow(
-                    motor_id, features, gating.status, gating.zscore_max,
-                    recorded_at, predicted_class, model_confidence, model_version,
-                    fault_confirmed,
+                    motor_id=motor_id,
+                    features=features,
+                    status=gating.status,
+                    zscore_max=gating.zscore_max,
+                    recorded_at=recorded_at,
+                    predicted_class=predicted_class,
+                    model_confidence=model_confidence,
+                    model_version=model_version,
+                    fault_confirmed=fault_confirmed,
+                    isolation_novelty=isolation_novelty,
+                    fault_confirmation=confirmation_dict,
                 )
             )
             logger.error(
@@ -409,6 +505,8 @@ class IngestionService:
                     model_confidence=row.model_confidence,
                     model_version=row.model_version,
                     fault_confirmed=row.fault_confirmed,
+                    isolation_novelty=row.isolation_novelty,
+                    fault_confirmation=row.fault_confirmation,
                 )
             except asyncpg.ForeignKeyViolationError:
                 logger.error(
@@ -424,20 +522,28 @@ class IngestionService:
             self._offline_flushed_total += 1
 
     async def _motor_known(self, motor_id: str) -> bool:
-        """True when the motor is commissioned in the asset registry.
+        """Validate active motor registration with fail-closed cold state.
 
-        Fail-open during database outages (Section 9): telemetry is
-        never refused because the grid/network is down — rows buffer,
-        and permanently-unregistrable rows are dropped with an explicit
-        error at flush time instead of blocking the pipeline.
+        A positive authoritative database lookup is cached. During a Supabase
+        outage, store-and-forward is allowed only for a motor whose active
+        registry state was already validated in this process. An unseen motor
+        is never accepted merely because the database cannot answer.
         """
         if motor_id in self._registered_motors:
             return True
         try:
             asset = await self._repo.get_motor_asset(motor_id)
-        except Exception:
-            return True  # database unreachable — fail-open (Section 9)
-        if asset is not None:
+        except Exception as exc:
+            self.database_connected = False
+            logger.warning(
+                "Motor registry lookup unavailable for %s (%s); rejecting "
+                "because no validated active-state cache exists.",
+                motor_id,
+                type(exc).__name__,
+            )
+            return False
+        self.database_connected = True
+        if asset is not None and bool(asset.get("active", True)):
             self._registered_motors.add(motor_id)
             return True
         return False
@@ -447,13 +553,22 @@ class IngestionService:
         gating: GatingResult,
         verdict: dict[str, object],
     ) -> dict[str, object]:
-        """Evaluate the mandatory pre-alert/pre-episode confirmation gate.
+        """Evaluate the mandatory Section 11.6 four-signal conjunction.
 
-        A classifier's first vote is diagnostic evidence, not an active
-        fault.  Confirmation requires either a complete stable five-window
-        class history or the explicit Section 11.6 multi-signal conjunction
-        (stable class, >5 population sigma, an absolute threshold breach,
-        and >70% model confidence).
+        There is no temporal-only bypass. A non-HEALTHY classifier verdict is
+        confirmed only when ALL four logical signals are true:
+
+        1. deviation signal: population/personalized z-score > 5 sigma AND the
+           live Isolation-Forest novelty gate tripped;
+        2. at least one absolute IEEE/ISO threshold breach;
+        3. model confidence > 70%;
+        4. a class-consistent strict majority over a complete five-window
+           temporal history.
+
+        Isolation Forest is folded into signal 1 exactly as required by
+        SIGMO_RULES.md Section 14.1.3: it is evidence, never an alert source by
+        itself. Every component flag is returned so API clients and tests can
+        reproduce a rejection without inferring hidden state.
         """
         predicted = str(verdict.get("predicted_class", ""))
         aggregation = verdict.get("temporal_aggregation")
@@ -465,37 +580,80 @@ class IngestionService:
             windows_seen = int(windows_seen_raw)
         except (TypeError, ValueError):
             windows_seen = 0
+
         class_consistent = bool(
             aggregation.get("stable")
             and aggregation.get("aggregated_class") == predicted
         )
-        confidence = float(verdict.get("confidence", 0.0))
-        temporal_confirmed = bool(
-            predicted != "HEALTHY"
-            and class_consistent
+        temporal_consistency_confirmed = bool(
+            class_consistent
             and windows_seen >= TEMPORAL_CONFIRMATION_MIN_WINDOWS
         )
-        multi_signal_confirmed = bool(
-            predicted != "HEALTHY"
-            and class_consistent
-            and float(gating.zscore_max) > MULTI_SIGNAL_MIN_ZSCORE
-            and bool(gating.breaches)
-            and confidence > MULTI_SIGNAL_MIN_CONFIDENCE
+        try:
+            confidence = float(verdict.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            confidence = 0.0
+
+        isolation = verdict.get("isolation_forest")
+        isolation = isolation if isinstance(isolation, dict) else {}
+        isolation_evaluated = bool(isolation.get("evaluated"))
+        isolation_novelty = bool(isolation.get("novelty"))
+        deviation_threshold_met = bool(
+            float(gating.zscore_max) > MULTI_SIGNAL_MIN_ZSCORE
         )
-        if temporal_confirmed:
-            reason: str | None = "stable_temporal_history"
-        elif multi_signal_confirmed:
-            reason = "explicit_multi_signal"
+        deviation_confirmed = bool(
+            deviation_threshold_met
+            and isolation_evaluated
+            and isolation_novelty
+        )
+        absolute_breach_confirmed = bool(gating.breaches)
+        confidence_confirmed = bool(
+            confidence > MULTI_SIGNAL_MIN_CONFIDENCE
+        )
+        non_healthy_prediction = bool(predicted and predicted != "HEALTHY")
+
+        signals = {
+            "deviation": deviation_confirmed,
+            "absolute_breach": absolute_breach_confirmed,
+            "model_confidence": confidence_confirmed,
+            "temporal_consistency": temporal_consistency_confirmed,
+        }
+        missing_signals = [name for name, met in signals.items() if not met]
+        four_signal_confirmed = bool(
+            non_healthy_prediction and all(signals.values())
+        )
+        if four_signal_confirmed:
+            reason = "four_signal_confirmed"
+        elif not non_healthy_prediction:
+            reason = "healthy_or_missing_prediction"
         else:
-            reason = None
+            reason = "four_signal_incomplete"
+
         return {
-            "confirmed": temporal_confirmed or multi_signal_confirmed,
+            "confirmed": four_signal_confirmed,
+            "four_signal_confirmed": four_signal_confirmed,
             "reason": reason,
-            "temporal_confirmed": temporal_confirmed,
-            "multi_signal_confirmed": multi_signal_confirmed,
+            "missing_signals": missing_signals,
+            "non_healthy_prediction": non_healthy_prediction,
+            "deviation_confirmed": deviation_confirmed,
+            "deviation_threshold_met": deviation_threshold_met,
+            "isolation_evaluated": isolation_evaluated,
+            "isolation_novelty": isolation_novelty,
+            "absolute_breach_confirmed": absolute_breach_confirmed,
+            "confidence_confirmed": confidence_confirmed,
+            "temporal_consistency_confirmed": temporal_consistency_confirmed,
+            # Backward-compatible names now mirror the strict semantics.
+            "temporal_confirmed": temporal_consistency_confirmed,
+            "multi_signal_confirmed": four_signal_confirmed,
             "class_consistent": class_consistent,
             "windows_seen": windows_seen,
             "required_temporal_windows": TEMPORAL_CONFIRMATION_MIN_WINDOWS,
+            "zscore_max": float(gating.zscore_max),
+            "required_zscore_strictly_greater_than": MULTI_SIGNAL_MIN_ZSCORE,
+            "model_confidence": confidence,
+            "required_confidence_strictly_greater_than": (
+                MULTI_SIGNAL_MIN_CONFIDENCE
+            ),
         }
 
     async def _log_fault_episode(
@@ -530,12 +688,12 @@ class IngestionService:
         predicted = str(verdict["predicted_class"])
         confidence = float(verdict["confidence"])
         zscore = float(gating.zscore_max)
-        absolute_breach = bool(gating.breaches)
-        aggregation = verdict.get("temporal_aggregation") or {}
+        isolation_novelty = bool(confirmation.get("isolation_novelty"))
+        absolute_breach = bool(
+            confirmation.get("absolute_breach_confirmed")
+        )
         trend_confirmed = bool(
-            aggregation
-            and aggregation.get("stable")
-            and aggregation.get("aggregated_class") == predicted
+            confirmation.get("temporal_consistency_confirmed")
         )
         stage = classify_stage(
             zscore_max=zscore,
@@ -555,6 +713,7 @@ class IngestionService:
                 urgency_stage=stage.stage,
                 model_confidence=confidence,
                 population_sigma=zscore,
+                isolation_novelty=isolation_novelty,
                 absolute_threshold_breached=absolute_breach,
                 trend_confirmed=trend_confirmed,
                 detected_at=detected_at,
@@ -590,14 +749,16 @@ class IngestionService:
                     ],
                     "absolute_threshold_breaches": list(gating.breaches),
                     "zscore_max": zscore,
+                    "isolation_forest": verdict.get("isolation_forest"),
+                    "fault_confirmation": confirmation,
                     "model_version": str(verdict["model_version"]),
                 },
             )
             logger.info(
                 "Fault episode logged motor=%s code=%s stage=%d "
-                "conf=%.2f sigma=%.2f abs=%s trend=%s",
+                "conf=%.2f sigma=%.2f isolation=%s abs=%s temporal=%s",
                 motor_id, taxonomy_code, stage.stage, confidence,
-                zscore, absolute_breach, trend_confirmed,
+                zscore, isolation_novelty, absolute_breach, trend_confirmed,
             )
         except Exception as exc:
             logger.error(
@@ -608,9 +769,10 @@ class IngestionService:
 
     async def ingest(self, frame: TelemetryFrame) -> tuple[float, WindowAnalysis | None]:
         """Process one frame; returns (window_fill_percent, analysis or None)."""
-        # Commissioning gate: reject the FIRST frame of an unregistered
-        # motor with an actionable 422 — never accumulate 15 frames and
-        # fail on the 16th. Fail-open during database outages (Section 9).
+        # Commissioning gate: reject the FIRST frame of an unregistered or
+        # inactive motor—never accumulate 15 frames and fail on the 16th.
+        # During a DB outage only a previously validated registry entry is
+        # accepted from the in-process cache.
         if not await self._motor_known(frame.motor_id):
             raise ValueError(
                 f"Motor {frame.motor_id!r} is not registered — commission "
@@ -659,6 +821,32 @@ class IngestionService:
             verdict = self._runtime.classify_temporal(
                 temporal_stream_id, ml_features
             )
+
+            # Section 14.1.3: the loaded Isolation Forest is evaluated on
+            # every classified steady-state window. It is signal 1 evidence,
+            # never an alert source by itself. A gate failure is explicit and
+            # fail-closed for confirmation while ingestion continues.
+            try:
+                novelty, novelty_detail = self._runtime.anomaly_gate(ml_features)
+                isolation_evidence: dict[str, object] = {
+                    "evaluated": True,
+                    "novelty": bool(novelty),
+                    "detail": novelty_detail,
+                }
+            except Exception as exc:
+                logger.error(
+                    "Isolation-Forest gate failed for device=%s motor=%s: %s",
+                    frame.device_id,
+                    frame.motor_id,
+                    exc,
+                )
+                isolation_evidence = {
+                    "evaluated": False,
+                    "novelty": False,
+                    "detail": "isolation_gate_unavailable",
+                }
+            verdict["isolation_forest"] = isolation_evidence
+
             confirmation = self._fault_confirmation(gating, verdict)
             fault_confirmed = bool(confirmation["confirmed"])
             reason_value = confirmation.get("reason")
@@ -669,6 +857,7 @@ class IngestionService:
             aggregation = verdict.get("temporal_aggregation")
             aggregation = dict(aggregation) if isinstance(aggregation, dict) else {}
             aggregation["fault_confirmation"] = confirmation
+            aggregation["isolation_forest"] = isolation_evidence
             verdict["temporal_aggregation"] = aggregation
 
         # Persist the raw classifier output for diagnostics together with
@@ -729,6 +918,12 @@ class IngestionService:
             ),
             fault_confirmed=fault_confirmed,
             confirmation_reason=confirmation_reason,
+            fault_confirmation=(
+                dict(verdict["fault_confirmation"])
+                if verdict is not None
+                and isinstance(verdict.get("fault_confirmation"), dict)
+                else None
+            ),
         )
         if verdict is not None:
             candidate_live = _LiveVerdict(
@@ -773,8 +968,8 @@ class IngestionService:
             ):
                 self._live_verdicts[frame.motor_id] = candidate_live
 
-            # Fault episode audit trail: only a stable temporal history or
-            # the explicit multi-signal conjunction may open an episode.
+            # Fault episode audit trail: only the strict Section 11.6
+            # four-signal conjunction may open an episode.
             if (
                 analysis.dominant_fault not in (None, "HEALTHY")
                 and fault_confirmed
@@ -1537,6 +1732,20 @@ class IngestionService:
                 except Exception:
                     snap = None
                 if snap is not None:
+                    confirmation = snap.get("fault_confirmation")
+                    confirmation = (
+                        confirmation if isinstance(confirmation, dict) else {}
+                    )
+                    strict_persisted_confirmation = bool(
+                        snap.get("fault_confirmed")
+                        and snap.get("isolation_novelty")
+                        and confirmation.get("deviation_confirmed")
+                        and confirmation.get("absolute_breach_confirmed")
+                        and confirmation.get("confidence_confirmed")
+                        and confirmation.get("temporal_consistency_confirmed")
+                    )
+                    if not strict_persisted_confirmation:
+                        continue
                     zscore = float(snap.get("zscore_max") or 0.0)
                     status = str(snap.get("status") or entry.status)
                     evidence = {
@@ -1572,20 +1781,14 @@ class IngestionService:
                             snap.get("envelope_peak_hz_c"),
                         ],
                         "zscore_max": zscore,
+                        "isolation_novelty": True,
+                        "fault_confirmation": confirmation,
                         "model_version": self.model_version,
                     }
-                else:  # live-only motor (DB outage window): overview data
-                    zscore = 0.0
-                    status = entry.status
-                    evidence = {
-                        "fundamental_hz": entry.fundamental_hz,
-                        "thd_percent_max": entry.thd_percent_max,
-                        "current_unbalance_percent": (
-                            entry.unbalance_percent
-                        ),
-                        "zscore_unavailable": True,
-                        "model_version": self.model_version,
-                    }
+                else:
+                    # A live-only/outage overview has no durable four-signal
+                    # evidence to reconcile. Never synthesize confirmation.
+                    continue
                 evidence["detected_via"] = "startup_reconciliation"
                 await self._repo.log_fault(
                     motor_id=motor_id,
@@ -1595,8 +1798,13 @@ class IngestionService:
                         float(entry.model_confidence or 0.0)
                     ),
                     population_sigma=zscore,
-                    absolute_threshold_breached=(status == "ANOMALY"),
-                    trend_confirmed=True,
+                    isolation_novelty=True,
+                    absolute_threshold_breached=bool(
+                        confirmation.get("absolute_breach_confirmed")
+                    ),
+                    trend_confirmed=bool(
+                        confirmation.get("temporal_consistency_confirmed")
+                    ),
                     spectral_evidence=evidence,
                     detected_at=entry.recorded_at,
                 )

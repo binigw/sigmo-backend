@@ -27,6 +27,10 @@ from ..config import DB
 from ..dsp.pipeline import ThreePhaseFeatures
 
 
+class DatabaseSchemaNotReady(RuntimeError):
+    """The database answered, but the mandatory SIGMO schema is incomplete."""
+
+
 class SigmoRepository:
     """Async repository over the external Supabase PostgreSQL database."""
 
@@ -63,6 +67,53 @@ class SigmoRepository:
         async with pool.acquire() as conn:
             await conn.execute(schema_sql)
 
+    async def healthcheck(self) -> None:
+        """Perform a real Supabase round trip and verify schema readiness.
+
+        A bare ``SELECT 1`` is insufficient: PostgreSQL can be reachable while
+        an idempotent startup migration failed, which must not be reported as
+        healthy. This probe therefore verifies the core tables and the new
+        auditable four-signal evidence columns without reading customer rows.
+        """
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            schema_ready = await conn.fetchval(
+                """
+                SELECT
+                    to_regclass('public.motors') IS NOT NULL
+                    AND to_regclass('public.telemetry_features') IS NOT NULL
+                    AND to_regclass('public.fault_logs') IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = 'telemetry_features'
+                          AND column_name = 'isolation_novelty'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = 'telemetry_features'
+                          AND column_name = 'fault_confirmation'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = 'fault_logs'
+                          AND column_name = 'isolation_novelty'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = 'fault_logs'
+                          AND column_name = 'four_signal_confirmed'
+                    )
+                """
+            )
+        if schema_ready is not True:
+            raise DatabaseSchemaNotReady(
+                "Mandatory SIGMO database tables/columns are missing"
+            )
+
     # ------------------------------------------------------------------
     # Adaptive-cadence telemetry logging (Section 10)
     # ------------------------------------------------------------------
@@ -98,6 +149,8 @@ class SigmoRepository:
         model_confidence: float | None = None,
         model_version: str | None = None,
         fault_confirmed: bool = False,
+        isolation_novelty: bool | None = None,
+        fault_confirmation: dict[str, object] | None = None,
         cadence_status: str | None = None,
     ) -> bool:
         """Persist one feature row if the adaptive cadence allows it.
@@ -138,10 +191,10 @@ class SigmoRepository:
                     envelope_peak_hz_a, envelope_peak_hz_b, envelope_peak_hz_c,
                     unbalance_percent, zscore_max,
                     predicted_class, model_confidence, model_version,
-                    fault_confirmed
+                    fault_confirmed, isolation_novelty, fault_confirmation
                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
                           $15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,
-                          $28)
+                          $28,$29,$30::jsonb)
                 """,
                 motor_id, now, status, features.mean_fundamental_hz,
                 pa.rms_a, pb.rms_a, pc.rms_a,
@@ -153,7 +206,8 @@ class SigmoRepository:
                 pa.envelope_peak_hz, pb.envelope_peak_hz, pc.envelope_peak_hz,
                 features.current_unbalance_percent, zscore_max,
                 predicted_class, model_confidence, model_version,
-                bool(fault_confirmed),
+                bool(fault_confirmed), isolation_novelty,
+                json.dumps(fault_confirmation) if fault_confirmation is not None else None,
             )
         if not bypass_cadence:
             self._last_logged[motor_id] = now
@@ -169,6 +223,7 @@ class SigmoRepository:
         urgency_stage: int,
         model_confidence: float,
         population_sigma: float,
+        isolation_novelty: bool,
         absolute_threshold_breached: bool,
         trend_confirmed: bool,
         spectral_evidence: dict[str, Any],
@@ -179,20 +234,34 @@ class SigmoRepository:
             raise ValueError(f"urgency_stage must be 1-4, got {urgency_stage}")
         if not 0.0 <= model_confidence <= 1.0:
             raise ValueError(f"model_confidence must be 0-1, got {model_confidence}")
+        if not (
+            population_sigma > 5.0
+            and isolation_novelty
+            and absolute_threshold_breached
+            and model_confidence > 0.70
+            and trend_confirmed
+        ):
+            raise ValueError(
+                "fault log rejected: strict Section 11.6 confirmation requires "
+                "zscore > 5, Isolation-Forest novelty, an absolute breach, "
+                "model confidence > 0.70, and multi-window temporal consistency"
+            )
         pool = self._require_pool()
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
                 INSERT INTO fault_logs (
                     motor_id, taxonomy_code, urgency_stage, model_confidence,
-                    population_sigma, absolute_threshold_breached,
-                    trend_confirmed, spectral_evidence, detected_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)
+                    population_sigma, isolation_novelty,
+                    absolute_threshold_breached, trend_confirmed,
+                    spectral_evidence, detected_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10)
                 RETURNING id
                 """,
                 motor_id, taxonomy_code, urgency_stage, model_confidence,
-                population_sigma, absolute_threshold_breached,
-                trend_confirmed, json.dumps(spectral_evidence),
+                population_sigma, bool(isolation_novelty),
+                absolute_threshold_breached, trend_confirmed,
+                json.dumps(spectral_evidence),
                 detected_at or datetime.now(timezone.utc),
             )
         return int(row["id"])
@@ -437,7 +506,7 @@ class SigmoRepository:
                     thd_percent_a, thd_percent_b, thd_percent_c,
                     unbalance_percent, zscore_max,
                     predicted_class, model_confidence, model_version,
-                    fault_confirmed,
+                    fault_confirmed, isolation_novelty, fault_confirmation,
                     envelope_peak_hz_a, envelope_peak_hz_b,
                     envelope_peak_hz_c,
                     rotor_sideband_db_a, rotor_sideband_db_b,
@@ -475,7 +544,7 @@ class SigmoRepository:
                        envelope_peak_hz_c,
                        unbalance_percent, zscore_max,
                        predicted_class, model_confidence, model_version,
-                       fault_confirmed
+                       fault_confirmed, isolation_novelty, fault_confirmation
                 FROM telemetry_features
                 WHERE motor_id = $1 AND status <> 'INRUSH_SUPPRESSED'
                 ORDER BY recorded_at DESC
@@ -526,7 +595,7 @@ class SigmoRepository:
                        rotor_sideband_db_c,
                        unbalance_percent, zscore_max,
                        predicted_class, model_confidence, model_version,
-                       fault_confirmed
+                       fault_confirmed, isolation_novelty, fault_confirmation
                 FROM telemetry_features
                 WHERE motor_id = $1 AND status <> 'INRUSH_SUPPRESSED'
                   AND recorded_at >= now() - make_interval(hours => $2)

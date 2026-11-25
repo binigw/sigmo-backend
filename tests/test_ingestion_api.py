@@ -491,6 +491,8 @@ class CaptureRepository(SigmoRepository):
         model_confidence: float | None = None,
         model_version: str | None = None,
         fault_confirmed: bool = False,
+        isolation_novelty: bool | None = None,
+        fault_confirmation: dict[str, object] | None = None,
         cadence_status: str | None = None,
     ) -> bool:
         # Re-run the REAL validation + cadence logic from the parent class,
@@ -524,6 +526,8 @@ class CaptureRepository(SigmoRepository):
                 "model_confidence": model_confidence,
                 "model_version": model_version,
                 "fault_confirmed": bool(fault_confirmed),
+                "isolation_novelty": isolation_novelty,
+                "fault_confirmation": fault_confirmation,
                 # physical columns needed by fetch_latest_snapshot
                 "fundamental_hz": features.mean_fundamental_hz,
                 "rms_a": features.phase_a.rms_a,
@@ -596,7 +600,11 @@ async def send_window(
             "i_b": waves[1][s].tolist(),
             "i_c": waves[2][s].tolist(),
         }
-        r = await client.post("/api/v2/telemetry", json=payload)
+        r = await client.post(
+            "/api/v2/telemetry",
+            json=payload,
+            headers={"X-API-Key": f"test-device-key-{motor_id}"},
+        )
         responses.append({"status_code": r.status_code, "body": r.json()})
         seq += 1
     return responses
@@ -655,10 +663,20 @@ async def run() -> None:
             "cabinet_number": "C-01", "line_zone_id": "LINE-A/ZONE-1",
             "nameplate_kw": 75.0, "rated_rpm": 2970, "drive_type": "DOL",
         })
-    auth.load_keys(
-        f"{TEST_DEVICE_KEY}:device,{TEST_DASHBOARD_KEY}:dashboard,"
-        f"{TEST_ADMIN_KEY}:admin"
+    bound_motor_ids = (
+        "MTR-HEALTHY", "MTR-FAULTY", "MTR-STARTUP", "MTR-OUTAGE",
+        "MTR-GAPPED", "MTR-UNREGISTERED", "MTR-UNREG-FK",
+        "MTR-FLUSH-01",
     )
+    bound_device_entries = [
+        f"test-device-key-{motor_id}:device:esp32-node-01:{motor_id}"
+        for motor_id in bound_motor_ids
+    ]
+    key_config = ",".join(
+        [f"{TEST_DEVICE_KEY}:device:d:M1", *bound_device_entries,
+         f"{TEST_DASHBOARD_KEY}:dashboard", f"{TEST_ADMIN_KEY}:admin"]
+    )
+    auth.load_keys(key_config)
     transport = httpx.ASGITransport(app=sigmo_main.app)
     async with (
         httpx.AsyncClient(
@@ -751,7 +769,10 @@ async def run() -> None:
             f"verdict={a['dominant_fault']}",
         )
 
-        # A5 — outage buffering then recovery flush
+        # A5 — outage buffering then recovery flush. Section 9 continuation
+        # is permitted only after active registry state was authoritatively
+        # validated and cached while Supabase was available.
+        assert await sigmo_main.service._motor_known("MTR-OUTAGE") is True
         repo.outage = True
         rows_before = len(repo.telemetry_rows)
         resp = await send_window(client, "MTR-OUTAGE", healthy)
@@ -939,10 +960,7 @@ async def run() -> None:
             and r.json().get("detail", {}).get("code") == "api_auth_not_configured",
             f"status={r.status_code}",
         )
-        auth.load_keys(
-            f"{TEST_DEVICE_KEY}:device,{TEST_DASHBOARD_KEY}:dashboard,"
-            f"{TEST_ADMIN_KEY}:admin"
-        )  # restore for any later use
+        auth.load_keys(key_config)  # restore for later bound-device checks
 
         # A17 — commissioning gate: an UNREGISTERED motor is refused on
         # the FIRST frame with an actionable 422 (never 15 silent frames
@@ -961,12 +979,12 @@ async def run() -> None:
             f"{sigmo_main.service.offline_buffer_depth}, detail={d17[:70]}",
         )
 
-        # A18 — FK resilience: telemetry for a never-commissioned motor
-        # accepted during an outage (fail-open, Section 9) is DROPPED
-        # loudly at flush time and does NOT block the rows behind it.
+        # A18 — an uncached/uncommissioned motor fails closed during an
+        # outage. It never reaches the raw accumulator or offline buffer, so
+        # a later valid motor is not blocked by an untrusted identity.
         repo.fk_motors.add("MTR-UNREG-FK")
         repo.outage = True
-        await send_window(client, "MTR-UNREG-FK", healthy)
+        rejected18 = await send_window(client, "MTR-UNREG-FK", healthy)
         buffered_depth = sigmo_main.service.offline_buffer_depth
         repo.outage = False
         await repo.upsert_motor_asset({
@@ -979,14 +997,16 @@ async def run() -> None:
         a18 = a18["body"]["analysis"]
         rows18 = {r["motor_id"] for r in repo.telemetry_rows}
         check(
-            "A18 FK drop at flush",
-            buffered_depth == 1
+            "A18 uncached outage identity rejected",
+            buffered_depth == 0
+            and all(r["status_code"] == 422 for r in rejected18)
             and a18["persisted"] and not a18["buffered_offline"]
             and sigmo_main.service.offline_buffer_depth == 0
-            and sigmo_main.service.offline_buffer_permanent_drops_total == 1
+            and sigmo_main.service.offline_buffer_permanent_drops_total == 0
             and "MTR-FLUSH-01" in rows18
             and "MTR-UNREG-FK" not in rows18,
-            f"buffered={buffered_depth}, persisted={a18['persisted']}, "
+            f"rejected={rejected18[0]['status_code']}, buffered="
+            f"{buffered_depth}, persisted={a18['persisted']}, "
             f"depth_after={sigmo_main.service.offline_buffer_depth}",
         )
 

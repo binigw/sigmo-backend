@@ -37,8 +37,10 @@ _ALLOWED_USER_ROLES: Final[frozenset[str]] = frozenset(
 )
 _HEADER: Final[str] = "X-API-Key"
 
-# Digest -> scope. Raw key material is never retained after configuration.
-_KEY_SCOPES: dict[bytes, str] = {}
+# Digest -> machine principal. Raw key material is never retained after
+# configuration. Device credentials may carry an exact server-side binding to
+# one physical ``device_id`` / ``motor_id`` pair (SIGMO_RULES.md Section 15).
+_KEY_PRINCIPALS: dict[bytes, "MachinePrincipal"] = {}
 
 RoleResolver = Callable[[str], Awaitable[str | None]]
 _ROLE_RESOLVER: RoleResolver | None = None
@@ -51,6 +53,30 @@ class UserPrincipal:
     user_id: str
     role: str
     email: str | None = None
+
+
+@dataclass(frozen=True)
+class MachinePrincipal:
+    """Server-validated API-key identity.
+
+    A ``device`` principal is operationally authorized only when both binding
+    fields are present and exactly match the telemetry payload. Scope-only
+    legacy device entries remain parseable so deployment starts cleanly, but
+    telemetry using them is rejected fail-closed as ``device_binding_required``.
+    Raw API-key material is never stored in this object.
+    """
+
+    scope: str
+    device_id: str | None = None
+    motor_id: str | None = None
+
+    @property
+    def is_bound_device(self) -> bool:
+        return bool(
+            self.scope == "device"
+            and self.device_id
+            and self.motor_id
+        )
 
 
 @dataclass(frozen=True)
@@ -69,9 +95,10 @@ ADMIN_KEY = frozenset({"admin"})
 # Most-specific rules MUST appear first. ``None`` means that credential class
 # is not a gate for the route. Open routes have no matching rule.
 _RULES: Final[tuple[RouteRule, ...]] = (
-    # Physical/server operations. Supabase user identity is not the device
-    # identity boundary; device hardening is handled by checklist section 4.
-    RouteRule("POST", "/api/v2/telemetry", frozenset({"device", "admin"}), None, True),
+    # Physical ingestion accepts ONLY a per-device machine credential. An
+    # Admin key cannot impersonate a physical node; the handler additionally
+    # enforces the credential's exact device_id/motor_id binding.
+    RouteRule("POST", "/api/v2/telemetry", frozenset({"device"}), None, True),
     RouteRule("POST", "/api/v2/maintenance/", ADMIN_KEY, None),
 
     # Admin asset/config routes require BOTH server-held Admin key and a
@@ -117,37 +144,75 @@ def _config_error(index: int, reason: str) -> ValueError:
 
 
 def load_keys(raw: str) -> int:
-    """Parse ``key:scope,key2:scope`` into the in-process digest store.
+    """Parse machine credentials into the in-process digest store.
+
+    Supported entries are comma-separated and intentionally strict:
+
+    * ``key:admin`` or ``key:dashboard``
+    * ``key:device:DEVICE_ID:MOTOR_ID`` (production physical node)
+    * ``key:device`` (legacy/unbound; parses, but telemetry is rejected)
 
     Parsing is transactional: malformed replacement config leaves the last
     known-good store untouched. The empty string clears the store so every
-    API-key-protected route fails closed with 503.
+    API-key-protected route fails closed with 503. Device and motor identifiers
+    are operational identities, not credentials; the raw key itself is hashed
+    immediately and never retained.
     """
-    parsed: dict[bytes, str] = {}
+    parsed: dict[bytes, MachinePrincipal] = {}
     seen_raw: list[str] = []
     entries = [entry.strip() for entry in (raw or "").split(",") if entry.strip()]
     for index, entry in enumerate(entries, start=1):
-        if entry.count(":") != 1:
-            raise _config_error(index, "expected exactly one ':' separator")
-        key, scope = (part.strip() for part in entry.rsplit(":", 1))
-        scope = scope.lower()
+        parts = [part.strip() for part in entry.split(":")]
+        if len(parts) not in (2, 4):
+            raise _config_error(
+                index,
+                "expected 'key:scope' or 'key:device:device_id:motor_id'",
+            )
+        key, scope = parts[0], parts[1].lower()
         if not key:
             raise _config_error(index, "key is empty")
         if not scope or scope not in _ALLOWED_SCOPES:
             raise _config_error(index, "scope is missing or unsupported")
         if any(hmac.compare_digest(key, prior) for prior in seen_raw):
             raise _config_error(index, "key is duplicated")
-        seen_raw.append(key)
-        parsed[_digest(key)] = scope
 
-    _KEY_SCOPES.clear()
-    _KEY_SCOPES.update(parsed)
+        device_id: str | None = None
+        motor_id: str | None = None
+        if len(parts) == 4:
+            if scope != "device":
+                raise _config_error(
+                    index, "only device scope may include a device/motor binding"
+                )
+            device_id, motor_id = parts[2], parts[3]
+            if not device_id or not motor_id:
+                raise _config_error(index, "device_id and motor_id must be non-empty")
+            if len(device_id) > 128 or len(motor_id) > 128:
+                raise _config_error(index, "device_id or motor_id exceeds 128 characters")
+        elif scope == "device":
+            # Migration-safe but fail-closed at request time. This avoids a
+            # startup outage while still preventing an unbound physical node
+            # from submitting even one telemetry frame.
+            logger.warning(
+                "Unbound device credential configured at SIGMO_API_KEYS entry #%d; "
+                "telemetry will be rejected until device_id/motor_id are bound.",
+                index,
+            )
+
+        seen_raw.append(key)
+        parsed[_digest(key)] = MachinePrincipal(
+            scope=scope,
+            device_id=device_id,
+            motor_id=motor_id,
+        )
+
+    _KEY_PRINCIPALS.clear()
+    _KEY_PRINCIPALS.update(parsed)
     return len(parsed)
 
 
 def reset_keys() -> None:
     """Test-only cleanup helper; production loads once during lifespan."""
-    _KEY_SCOPES.clear()
+    _KEY_PRINCIPALS.clear()
 
 
 def configure_role_resolver(resolver: RoleResolver | None) -> None:
@@ -156,14 +221,20 @@ def configure_role_resolver(resolver: RoleResolver | None) -> None:
     _ROLE_RESOLVER = resolver
 
 
-def _scope_for(raw_key: str) -> str | None:
+def _machine_principal_for(raw_key: str) -> MachinePrincipal | None:
     candidate = _digest(raw_key)
-    matched: str | None = None
+    matched: MachinePrincipal | None = None
     # Check every digest. No early exit based on attacker-controlled input.
-    for digest, scope in _KEY_SCOPES.items():
+    for digest, principal in _KEY_PRINCIPALS.items():
         if hmac.compare_digest(candidate, digest):
-            matched = scope
+            matched = principal
     return matched
+
+
+def _scope_for(raw_key: str) -> str | None:
+    """Compatibility/audit helper returning only the validated scope."""
+    principal = _machine_principal_for(raw_key)
+    return principal.scope if principal is not None else None
 
 
 def _rule_for(method: str, path: str) -> RouteRule | None:
@@ -259,18 +330,19 @@ async def enforce_api_key(request: Request, call_next) -> Response:
         return await call_next(request)
 
     if rule.api_scopes is not None:
-        if not _KEY_SCOPES:
+        if not _KEY_PRINCIPALS:
             return _error(
                 503,
                 "api_auth_not_configured",
                 "API authentication is not configured.",
             )
         supplied = request.headers.get(_HEADER, "")
-        scope = _scope_for(supplied) if supplied else None
-        if scope is None:
+        principal = _machine_principal_for(supplied) if supplied else None
+        if principal is None:
             return _error(401, "invalid_api_key", "Missing or invalid API key.")
-        if scope not in rule.api_scopes:
+        if principal.scope not in rule.api_scopes:
             return _error(403, "insufficient_scope", "API key scope is not permitted.")
+        request.state.machine_principal = principal
 
     if rule.user_roles is not None:
         denied = await _validate_user(request, rule.user_roles)
@@ -281,8 +353,46 @@ async def enforce_api_key(request: Request, call_next) -> Response:
 
 
 def require_principal(request: Request) -> UserPrincipal:
-    """Return the middleware-validated principal or fail closed in handlers."""
+    """Return the middleware-validated human principal or fail closed."""
     principal = getattr(request.state, "user_principal", None)
     if not isinstance(principal, UserPrincipal):
         raise RuntimeError("Validated user principal is missing from request state")
     return principal
+
+
+def require_machine_principal(request: Request) -> MachinePrincipal:
+    """Return the middleware-validated machine principal or fail closed."""
+    principal = getattr(request.state, "machine_principal", None)
+    if not isinstance(principal, MachinePrincipal):
+        raise RuntimeError("Validated machine principal is missing from request state")
+    return principal
+
+
+def device_binding_error(
+    principal: MachinePrincipal,
+    *,
+    device_id: str,
+    motor_id: str,
+) -> tuple[str, str] | None:
+    """Validate one physical telemetry identity without exposing key material.
+
+    Returns ``(code, message)`` on rejection and ``None`` on an exact match.
+    The comparison is deliberately server-side: payload identities are never
+    trusted merely because they passed the Pydantic shape contract.
+    """
+    if principal.scope != "device":
+        return (
+            "device_scope_required",
+            "Telemetry requires a per-device credential.",
+        )
+    if not principal.is_bound_device:
+        return (
+            "device_binding_required",
+            "The device credential is not bound to a device_id/motor_id pair.",
+        )
+    if principal.device_id != device_id or principal.motor_id != motor_id:
+        return (
+            "device_binding_mismatch",
+            "Telemetry identity does not match the credential binding.",
+        )
+    return None

@@ -113,13 +113,25 @@ class WindowAnalysis(BaseModel):
     model_version: str | None = None
     fault_confirmed: bool = False
     confirmation_reason: str | None = None
+    fault_confirmation: dict[str, object] | None = Field(
+        default=None,
+        description=(
+            "Auditable Section 11.6 signal flags, thresholds, missing signals "
+            "and final strict four-signal decision."
+        ),
+    )
 
 
 class HealthResponse(BaseModel):
-    """Liveness/readiness for deployment monitoring."""
+    """Liveness/readiness from a real, credential-safe database probe."""
 
     service: str
+    database_configured: bool
     database_connected: bool
+    database_status: Literal[
+        "connected", "unconfigured", "unreachable", "schema_unready"
+    ]
+    database_error_code: str | None = None
     offline_buffer_depth: int
     offline_buffer_buffered_total: int = Field(default=0, ge=0)
     offline_buffer_flushed_total: int = Field(default=0, ge=0)
@@ -236,7 +248,7 @@ class MotorAssessment(BaseModel):
     right now — physical snapshot, dominant-fault verdict, health index
     and the deterministic Section 14 RUL — and the exact field
     foundation for the Dual-View UX (SIGMO_RULES.md Section 6) when it
-    is built. No field in this payload is ever a placeholder estimate.
+    is built. Every field carries measured or explicitly unavailable data.
     """
 
     motor_id: str

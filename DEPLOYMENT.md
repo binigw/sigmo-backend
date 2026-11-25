@@ -30,7 +30,7 @@ Admin browser ──► Vercel server proxy ──(server Admin key + caller Bea
 
 `dashboard` scope ያለው legacy compatibility value human authorization አይሰጥም። Protected human routes valid Supabase Bearer እና `public.user_roles` DB role ይጠይቃሉ።
 
-Production API credentials Render secret store ውስጥ `SIGMO_API_KEYS` በሚለው environment variable ብቻ ይኖራሉ። እያንዳንዱ entry server-issued credential፣ አንድ colon፣ እና `device`፣ `dashboard` ወይም `admin` scope ይይዛል። Documentation፣ source፣ build log፣ screenshot ወይም chat ውስጥ real value ፈጽሞ አይገባም።
+Production API credentials Render secret store ውስጥ `SIGMO_API_KEYS` environment variable ብቻ ይኖራሉ። `admin` እና `dashboard` entry `key:scope` format ይጠቀማሉ፤ physical node ግን `key:device:DEVICE_ID:MOTOR_ID` ብሎ ከአንድ device እና ከአንድ motor ጋር server-side መታሰር አለበት። `key:device` ብቻ የሆነ legacy/unbound entry startupን አያቆምም፣ ግን telemetry ሁሉ በ`device_binding_required` 403 fail-closed ይደረጋል። Documentation፣ source፣ build log፣ screenshot ወይም chat ውስጥ real credential ፈጽሞ አይገባም።
 
 > **የ Render value ጥንቃቄ:** `SIGMO_API_KEYS=` የሚለውን በvalue ውስጥ አይጨምሩ፣ valueን በquote አይክበቡ፣ semicolon አይጠቀሙ። Malformed entry application startupን fail-closed ያደርጋል፤ log ውስጥ entry number ብቻ ይታያል እንጂ raw credential አይታተምም።
 
@@ -86,7 +86,7 @@ RUL አይሰላም፣ asset registry አይሰራም (degraded mode)።
 
 | ምልክት | ምክንያት / መፍትሔ |
 |---|---|
-| Deploy failed + `Application startup failed` | failed deploy ውስጥ **የመጀመሪያውን traceback/error** ይክፈቱ። `Invalid SIGMO_API_KEYS entry #…` ከሆነ ከላይ ባለው exact `key:scope` format ያስተካክሉ። Public health 200 መመለሱ የቀድሞው release ጤናማ መሆኑን ብቻ ሊያሳይ ይችላል፤ failed release እንደተሳካ ማስረጃ አይደለም። |
+| Deploy failed + `Application startup failed` | failed deploy ውስጥ **የመጀመሪያውን traceback/error** ይክፈቱ። `Invalid SIGMO_API_KEYS entry #…` ከሆነ Admin/Dashboard `key:scope` ወይም device `key:device:DEVICE_ID:MOTOR_ID` exact format ያስተካክሉ። Public health 200 መመለሱ የቀድሞው release ጤናማ መሆኑን ብቻ ሊያሳይ ይችላል፤ failed release እንደተሳካ ማስረጃ አይደለም። |
 | ሁሉም ጥሪ 503 | `SIGMO_API_KEYS` አልተሰበሰበም — Render Environment ያስተካክሉ |
 | 401 | ቁልፍ የለም ወይም የተሳሳተ — `X-API-Key` header ያረጋግጡ |
 | 403 | ትክክለኛ ቁልፍ ግን የተሳሳተ scope — ለምሳሌ dashboard key በ telemetry POST ላይ |

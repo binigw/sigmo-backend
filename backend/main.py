@@ -63,8 +63,9 @@ Origins are env-driven via CORS_ALLOW_ORIGINS (comma-separated,
 default ``*`` for MVP); credentials are never required by the API.
 
 Startup behaviour honours Section 9 outage tolerance: if Supabase is
-unreachable at boot, the service still starts, ingests, analyzes, and
-buffers feature rows in RAM, then flushes when the database returns.
+unreachable at boot, the service still starts. Ingestion/analyse/RAM
+store-and-forward continues only for motor identities whose active registry
+state was already validated in-process; an uncached identity fails closed.
 """
 from __future__ import annotations
 
@@ -81,8 +82,10 @@ from fastapi.responses import JSONResponse
 
 from .api.auth import (
     configure_role_resolver,
+    device_binding_error,
     enforce_api_key,
     load_keys,
+    require_machine_principal,
     require_principal,
 )
 from .api.ingestion import IngestionService
@@ -160,10 +163,13 @@ async def lifespan(app: FastAPI):
             )
     except Exception as exc:
         # Section 9: never refuse to start because the grid/network is down.
+        # Do not print a driver message: it may contain connection metadata.
         service.database_connected = False
         logger.error(
-            "Supabase unavailable at startup (%s). Running in degraded "
-            "store-and-forward mode; features will buffer in RAM.", exc,
+            "Supabase connection/schema unavailable at startup (%s). "
+            "Running in degraded mode; only previously validated motor "
+            "identities may use RAM store-and-forward.",
+            type(exc).__name__,
         )
     yield
     await repository.close()
@@ -199,16 +205,28 @@ async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse
 
 
 @app.post("/api/v2/telemetry", response_model=FrameAck)
-async def ingest_telemetry(frame: TelemetryFrame) -> FrameAck:
-    """Accept one raw three-phase frame from an ESP32 node.
+async def ingest_telemetry(frame: TelemetryFrame, request: Request) -> FrameAck:
+    """Accept one bound raw three-phase frame from an ESP32 node.
 
-    The frame is validated by the TelemetryFrame contract (length,
-    sampling rate, finiteness), accumulated in RAM, and — when a
-    32,768-sample window completes — pushed through the full DSP +
-    gating + adaptive persistence chain. The response tells the firmware
-    whether its frame was accepted and how full the current window is,
-    and carries the window analysis when one was produced.
+    Before any sample reaches an accumulator, the server validates that the
+    per-device API credential is bound to the payload's exact ``device_id``
+    and ``motor_id``. The frame then passes the TelemetryFrame contract
+    (length, sampling rate, finiteness) and — when a 32,768-sample window
+    completes — the full DSP, anomaly-gate, classifier and strict four-signal
+    confirmation chain.
     """
+    principal = require_machine_principal(request)
+    binding_error = device_binding_error(
+        principal,
+        device_id=frame.device_id,
+        motor_id=frame.motor_id,
+    )
+    if binding_error is not None:
+        code, message = binding_error
+        raise HTTPException(
+            status_code=403,
+            detail={"code": code, "message": message},
+        )
     try:
         fill, analysis = await service.ingest(frame)
     except ValueError:
@@ -228,9 +246,13 @@ async def ingest_telemetry(frame: TelemetryFrame) -> FrameAck:
 
 @app.get("/api/v2/health", response_model=HealthResponse)
 async def health() -> HealthResponse:
+    database = await service.check_database_health()
     return HealthResponse(
         service="sigmo-v2-backend",
-        database_connected=service.database_connected,
+        database_configured=database.configured,
+        database_connected=database.connected,
+        database_status=database.status,  # type: ignore[arg-type]
+        database_error_code=database.error_code,
         offline_buffer_depth=service.offline_buffer_depth,
         offline_buffer_buffered_total=service.offline_buffer_buffered_total,
         offline_buffer_flushed_total=service.offline_buffer_flushed_total,

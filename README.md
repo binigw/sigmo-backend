@@ -49,13 +49,15 @@ absent.
 
 - `DATABASE_URL` — Supabase PostgreSQL connection string (session
   pooler, port 5432, `?sslmode=require`). **Without it the service
-  runs in degraded store-and-forward mode** (ingestion, gating, and ML
-  verdicts still work; persisted history, RUL, and admin writes
-  require the database).
-- `SIGMO_API_KEYS` — comma-separated production credential/scope pairs.
-  Each entry contains one server-issued credential, one colon, and one of the
-  exact scopes `device`, `dashboard`, or `admin`. Real values belong only in
-  the deployment secret store and are never shown in documentation.
+  runs in degraded store-and-forward mode** for device/motor identities whose
+  active registry state was already validated and cached (gating and ML still
+  work; new/uncached identities fail closed, while persisted history, RUL, and
+  admin writes require the database).
+- `SIGMO_API_KEYS` — comma-separated production credentials. Admin/dashboard
+  entries use `key:scope`; every physical node must use
+  `key:device:DEVICE_ID:MOTOR_ID`. A legacy `key:device` entry is unbound and
+  telemetry is rejected fail-closed. Real values belong only in the deployment
+  secret store and are never shown in documentation.
 - `CORS_ALLOW_ORIGINS` — optional comma-separated origin allowlist.
 
 See `DEPLOYMENT.md` for the full commissioning guide.

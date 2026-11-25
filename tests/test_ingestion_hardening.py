@@ -10,12 +10,14 @@ import asyncio
 from collections import deque
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import asyncpg
 import pytest
 from pydantic import ValidationError
 
-sys.path.insert(0, "/home/user/sigmo_v2")
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 from backend.analysis.gating import GatingResult
 from backend.api import ingestion as ingestion_module
@@ -111,6 +113,7 @@ class _Runtime:
 
     def __init__(self) -> None:
         self.stream_ids: list[str] = []
+        self.anomaly_calls = 0
 
     def classify_temporal(self, stream_id: str, _features: dict[str, float]):
         self.stream_ids.append(stream_id)
@@ -127,6 +130,10 @@ class _Runtime:
                 "stable": True,
             },
         }
+
+    def anomaly_gate(self, _features: dict[str, float]):
+        self.anomaly_calls += 1
+        return True, "novelty gate TRIPPED"
 
 
 @pytest.mark.asyncio
@@ -215,6 +222,7 @@ async def test_device_motor_stream_identity_and_authoritative_capture_time(
         "DEV-A\x1fMTR-1",
         "DEV-B\x1fMTR-1",
     ]
+    assert service._runtime.anomaly_calls == 2
     # Persistence uses the first frame's node timestamp, while analysis
     # completion uses the last frame's node timestamp — never server now().
     assert persisted_times == [base, base]
@@ -224,11 +232,21 @@ async def test_device_motor_stream_identity_and_authoritative_capture_time(
     )
 
 
-def _verdict(*, windows: int, confidence: float = 0.60) -> dict[str, object]:
+def _verdict(
+    *,
+    windows: int,
+    confidence: float = 0.60,
+    isolation_novelty: bool = True,
+) -> dict[str, object]:
     return {
         "predicted_class": "BEARING_OUTER_RACE",
         "confidence": confidence,
         "model_version": "focused-test",
+        "isolation_forest": {
+            "evaluated": True,
+            "novelty": isolation_novelty,
+            "detail": "controlled software regression evidence",
+        },
         "temporal_aggregation": {
             "aggregated_class": "BEARING_OUTER_RACE",
             "vote_count": windows,
@@ -239,29 +257,34 @@ def _verdict(*, windows: int, confidence: float = 0.60) -> dict[str, object]:
     }
 
 
-def test_fault_confirmation_requires_full_history_or_multi_signal() -> None:
-    weak_gate = GatingResult("HEALTHY", (), 0.0)
-    first = IngestionService._fault_confirmation(
-        weak_gate, _verdict(windows=1)
+def test_fault_confirmation_requires_strict_four_signal_conjunction() -> None:
+    strong_gate = GatingResult("ANOMALY", ("THD",), 5.01)
+    one_window = IngestionService._fault_confirmation(
+        strong_gate, _verdict(windows=1, confidence=0.71)
     )
-    stable = IngestionService._fault_confirmation(
-        weak_gate, _verdict(windows=5)
+    five_window_only = IngestionService._fault_confirmation(
+        GatingResult("HEALTHY", (), 0.0),
+        _verdict(windows=5, confidence=0.60, isolation_novelty=False),
     )
-    multi = IngestionService._fault_confirmation(
-        GatingResult("ANOMALY", ("THD",), 5.01),
-        _verdict(windows=1, confidence=0.71),
+    complete = IngestionService._fault_confirmation(
+        strong_gate, _verdict(windows=5, confidence=0.71)
     )
     threshold_edges = IngestionService._fault_confirmation(
         GatingResult("ANOMALY", ("THD",), 5.0),
-        _verdict(windows=1, confidence=0.70),
+        _verdict(windows=5, confidence=0.70),
     )
 
-    assert first["confirmed"] is False
-    assert stable["confirmed"] is True
-    assert stable["reason"] == "stable_temporal_history"
-    assert multi["confirmed"] is True
-    assert multi["reason"] == "explicit_multi_signal"
+    assert one_window["confirmed"] is False
+    assert one_window["missing_signals"] == ["temporal_consistency"]
+    assert five_window_only["confirmed"] is False
+    assert five_window_only["temporal_consistency_confirmed"] is True
+    assert complete["confirmed"] is True
+    assert complete["reason"] == "four_signal_confirmed"
+    assert complete["missing_signals"] == []
     assert threshold_edges["confirmed"] is False
+    assert threshold_edges["missing_signals"] == [
+        "deviation", "model_confidence"
+    ]
 
 
 class _FaultRepo:
@@ -293,12 +316,13 @@ async def test_fault_episode_and_alerts_are_confirmation_gated() -> None:
     )
     assert repo.calls == []
 
-    confirmed = _verdict(windows=5)
+    strong_gate = GatingResult("ANOMALY", ("THD",), 5.01)
+    confirmed = _verdict(windows=5, confidence=0.71)
     confirmed["fault_confirmation"] = (
-        IngestionService._fault_confirmation(gating, confirmed)
+        IngestionService._fault_confirmation(strong_gate, confirmed)
     )
     await service._log_fault_episode(
-        "MTR-1", _features(), gating, confirmed, detected_at
+        "MTR-1", _features(), strong_gate, confirmed, detected_at
     )
     assert len(repo.calls) == 1
     assert repo.calls[0]["detected_at"] == detected_at

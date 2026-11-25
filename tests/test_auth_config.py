@@ -31,7 +31,8 @@ def rejected(raw: str) -> str:
 def run() -> None:
     auth.reset_keys()
     count = auth.load_keys(
-        "  device-key:device, dashboard-key:DASHBOARD, admin-key:admin  "
+        "  device-key:device:NODE-01:MOTOR-01, "
+        "dashboard-key:DASHBOARD, admin-key:admin  "
     )
     check("K1 valid three-scope configuration", count == 3)
     check(
@@ -48,7 +49,8 @@ def run() -> None:
 
     check(
         "K5 semicolon-separated pairs rejected",
-        "exactly one ':'" in rejected("first:device;second:dashboard"),
+        "expected 'key:scope'"
+        in rejected("first:device;second:dashboard"),
     )
     check(
         "K6 unsupported scope rejected",
@@ -63,8 +65,8 @@ def run() -> None:
         "duplicated" in rejected("same:device,same:dashboard"),
     )
     check(
-        "K9 extra colon rejected",
-        "exactly one ':'" in rejected("prefix:key:device"),
+        "K9 incomplete binding rejected",
+        "expected 'key:scope'" in rejected("prefix:device:node"),
     )
 
     # Parsing is transactional: a malformed replacement cannot partially

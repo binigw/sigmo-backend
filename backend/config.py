@@ -89,8 +89,9 @@ class APIConfig:
         o.strip() for o in os.environ.get("CORS_ALLOW_ORIGINS", "*").split(",")
         if o.strip()
     ))
-    # API keys (Section 7 hardening): comma-separated "key:scope" pairs
-    # from the SIGMO_API_KEYS secret. Parsed by backend.api.auth.load_keys
+    # API keys (Sections 7/15 hardening): comma-separated credentials from
+    # SIGMO_API_KEYS. Admin/dashboard use ``key:scope``; a physical node uses
+    # ``key:device:DEVICE_ID:MOTOR_ID``. Parsed by backend.api.auth.load_keys
     # at startup; raw values never leave this field.
     api_keys_raw: str = field(default_factory=lambda: (
         os.environ.get("SIGMO_API_KEYS", "")

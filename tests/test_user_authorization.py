@@ -65,7 +65,8 @@ async def run() -> None:
         invitations_api.ensure_configured = lambda: None
         auth.configure_role_resolver(fake_role)
         auth.load_keys(
-            "device-test:device,dashboard-public:dashboard,admin-server:admin"
+            "device-test:device:DEV-A:MTR-1,"
+            "dashboard-public:dashboard,admin-server:admin"
         )
 
         app = FastAPI()

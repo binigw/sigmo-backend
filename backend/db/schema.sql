@@ -118,7 +118,9 @@ CREATE TABLE IF NOT EXISTS telemetry_features (
     predicted_class     TEXT,
     model_confidence    DOUBLE PRECISION,
     model_version       TEXT,
-    fault_confirmed     BOOLEAN NOT NULL DEFAULT FALSE
+    fault_confirmed     BOOLEAN NOT NULL DEFAULT FALSE,
+    isolation_novelty   BOOLEAN,
+    fault_confirmation  JSONB
 );
 -- Idempotent migration for databases provisioned before the Phase-4
 -- wiring (apply_schema runs at every boot; ADD COLUMN IF NOT EXISTS is
@@ -127,7 +129,9 @@ ALTER TABLE telemetry_features
     ADD COLUMN IF NOT EXISTS predicted_class TEXT,
     ADD COLUMN IF NOT EXISTS model_confidence DOUBLE PRECISION,
     ADD COLUMN IF NOT EXISTS model_version TEXT,
-    ADD COLUMN IF NOT EXISTS fault_confirmed BOOLEAN NOT NULL DEFAULT FALSE;
+    ADD COLUMN IF NOT EXISTS fault_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS isolation_novelty BOOLEAN,
+    ADD COLUMN IF NOT EXISTS fault_confirmation JSONB;
 
 CREATE INDEX IF NOT EXISTS idx_telemetry_motor_time
     ON telemetry_features (motor_id, recorded_at DESC);
@@ -143,16 +147,36 @@ CREATE TABLE IF NOT EXISTS fault_logs (
     urgency_stage       SMALLINT    NOT NULL CHECK (urgency_stage BETWEEN 1 AND 4),
     model_confidence    DOUBLE PRECISION NOT NULL CHECK (model_confidence BETWEEN 0 AND 1),
     population_sigma    DOUBLE PRECISION NOT NULL,
+    isolation_novelty   BOOLEAN     NOT NULL DEFAULT FALSE,
     absolute_threshold_breached BOOLEAN NOT NULL,
     trend_confirmed     BOOLEAN     NOT NULL,
     four_signal_confirmed BOOLEAN   GENERATED ALWAYS AS
-        (population_sigma > 5.0 AND absolute_threshold_breached
+        (population_sigma > 5.0 AND isolation_novelty
+         AND absolute_threshold_breached
          AND model_confidence > 0.70 AND trend_confirmed) STORED,
     physically_verified BOOLEAN     NOT NULL DEFAULT FALSE,
     verified_by         TEXT,
     spectral_evidence   JSONB       NOT NULL,
     resolved_at         TIMESTAMPTZ
 );
+ALTER TABLE fault_logs
+    ADD COLUMN IF NOT EXISTS isolation_novelty BOOLEAN NOT NULL DEFAULT FALSE;
+-- Existing installations already have the generated four-signal column. This
+-- additional constraint makes Isolation-Forest novelty part of logical signal
+-- 1 for every NEW confirmed row without rewriting historical audit evidence.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'fault_logs_confirmed_requires_isolation'
+          AND conrelid = 'public.fault_logs'::regclass
+    ) THEN
+        ALTER TABLE public.fault_logs
+            ADD CONSTRAINT fault_logs_confirmed_requires_isolation
+            CHECK (NOT four_signal_confirmed OR isolation_novelty) NOT VALID;
+    END IF;
+END;
+$$;
 CREATE INDEX IF NOT EXISTS idx_fault_logs_motor ON fault_logs (motor_id, detected_at DESC);
 
 -- Operator alert dismissals — live alert hygiene for the dashboard
