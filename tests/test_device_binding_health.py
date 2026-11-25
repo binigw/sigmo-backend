@@ -11,7 +11,7 @@ from backend import main as sigmo_main
 from backend.api import auth
 from backend.api.ingestion import DatabaseHealth, IngestionService
 from backend.config import DSP
-from backend.db.repository import DatabaseSchemaNotReady
+from backend.db.repository import DatabaseProbeFailed, DatabaseSchemaNotReady
 
 
 @pytest.fixture(autouse=True)
@@ -215,6 +215,18 @@ async def test_database_health_reports_real_probe_success_and_failure(
     assert schema_result.connected is False
     assert schema_result.status == "schema_unready"
     assert schema_result.error_code == "database_schema_unready"
+
+    dns_repo = _HealthRepository(
+        DatabaseProbeFailed("database_dns_failed", "gaierror")
+    )
+    dns_failed = IngestionService(dns_repo)  # type: ignore[arg-type]
+    dns_result = await dns_failed.check_database_health()
+    assert dns_repo.probes == 1
+    assert dns_result.configured is True
+    assert dns_result.connected is False
+    assert dns_result.status == "unreachable"
+    assert dns_result.error_code == "database_dns_failed"
+    assert "secret" not in repr(dns_result)
 
 
 @pytest.mark.asyncio

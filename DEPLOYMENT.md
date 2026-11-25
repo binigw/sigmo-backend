@@ -45,19 +45,14 @@ Production API credentials Render secret store ውስጥ `SIGMO_API_KEYS` enviro
 ያለ Supabase አገልግሎቱ ingest + verdict ብቻ ይሰጣል — telemetry አይቀመጥም፣
 RUL አይሰላም፣ asset registry አይሰራም (degraded mode)።
 
-1. **[supabase.com](https://supabase.com)** በግባ → **New project**
-2. - Name: `sigmo-production`
-   - Database Password: **ጠንካራ የይለፍ ቃል ፍጠሩ እና ያስቀምጡ** (ለምሳሌ 20+ ቁምፊዎች)
-   - Region: **Central EU (Frankfurt)** — ከ Render ጋር አንድ ክልል (ዝቅተኛ latency)
-3. Project ሲነሳ፡ **Connect** (ወይም Project Settings → Database) →
-   **Connection pooling → Session mode** ይምረጡ። Supabase የሚያቀርበውን actual project URI በprivate credential manager ውስጥ ያስቀምጡ፤ documentation፣ chat ወይም source ውስጥ አይቅዱት።
-4. Supabase የሰጠው actual Session-mode URI TLSን እንዲጠይቅ ያረጋግጡ። **Session mode (port 5432)** ብቻ ይጠቀሙ — Transaction mode (port 6543) ከasyncpg prepared statements ጋር አይስማማም።
-5. Actual URIን Render → `sigmo-backend` → Environment ውስጥ `DATABASE_URL` secret አድርገው ያስቀምጡ እና Save ያድርጉ። Secret valueን deployment log ወይም screenshot ውስጥ አያሳዩ።
-6. **ማረጋገጫ፡** `https://sigmo-backend-w4cx.onrender.com/api/v2/health` ሲጎትቱ
-   `"database_connected": true` መሆኑን ያዩ።
-7. **Schema በራስ-ሰር ይፈጠራል** — ምንም SQL በእጅ መሮጥ አያስፈልግም፤ አገልግሎቱ ሲነሳ
-   `schema.sql` በ idempotent መንገድ ይተገበራል (motors, telemetry_features,
-   plant_config, fault_logs, baselines + 90-day cleanup)።
+1. **[supabase.com](https://supabase.com)** በመግባት ነባሩን SIGMO project ይምረጡ። **አዲስ project አይፍጠሩ**፤ ይህ deployment ነባሩን database እና ታሪኩን መጠበቅ አለበት።
+2. ነባሩ project paused/deleted/unavailable ከሆነ በዚያው account/organization ውስጥ restore ወይም resume ያድርጉ። የተሳሳተ project በመገመት አይቀይሩ።
+3. **Connect** (ወይም Project Settings → Database) → **Connection pooling → Session mode** ይምረጡ። Supabase የሚያቀርበውን actual existing-project URI በprivate credential manager ውስጥ ያስቀምጡ፤ documentation፣ chat ወይም source ውስጥ አይቅዱት።
+4. **Session mode (port 5432)** ይመረጣል። በ Render ላይ ያለው ነባር URI Transaction mode (port 6543) ከሆነም backend `statement_cache_size=0` በመጠቀም ይደግፈዋል። TLS backend ውስጥ ሁልጊዜ `require` ነው፤ URI `verify-ca`/`verify-full` ካለው ጠንካራ setting ይጠበቃል።
+5. Actual URIን Render → `sigmo-backend` → Environment ውስጥ `DATABASE_URL` secret አድርገው ያስቀምጡ እና Save ያድርጉ። Secret valueን deployment log፣ screenshot ወይም chat ውስጥ አያሳዩ።
+6. Render Shell ውስጥ credential-safe read-only diagnosis ለማድረግ `python scripts/diagnose_database.py --expected-project-ref dqifynbqehvzhcmqytto` ያሂዱ። ይህ ref ከproduction frontend የተረጋገጠው public project identifier ነው። Output URI/host/user/password አያትምም፤ project-ref match፣ DNS፣ connection እና schema-ready boolean/code ብቻ ያሳያል።
+7. **ማረጋገጫ፡** `https://sigmo-backend-w4cx.onrender.com/api/v2/health` ሲጎትቱ `"database_connected": true`, `"database_status": "connected"`, `"database_error_code": null` መሆኑን ያዩ። HTTP 200 ብቻ በቂ አይደለም።
+8. **Schema በራስ-ሰር ይተገበራል** — ምንም SQL በእጅ መሮጥ አያስፈልግም፤ `schema.sql` በ startup እና ከtransient outage recovery በኋላ idempotent በሆነ መንገድ ይተገበራል (motors, telemetry_features, plant_config, fault_logs, baselines + 90-day cleanup)።
 
 ---
 
@@ -91,7 +86,7 @@ RUL አይሰላም፣ asset registry አይሰራም (degraded mode)።
 | 401 | ቁልፍ የለም ወይም የተሳሳተ — `X-API-Key` header ያረጋግጡ |
 | 403 | ትክክለኛ ቁልፍ ግን የተሳሳተ scope — ለምሳሌ dashboard key በ telemetry POST ላይ |
 | telemetry POST 422 "not registered" | ሞተሩ በ Asset registry አልተመዘገበም — መጀመሪያ `PUT /api/v2/admin/motor-assets/{motor_id}` ቁምሉ፣ ከዚያ ESP32 እንደገና ይላክ (በኋላ በራሱ ይቀጥላል) |
-| `database_connected: false` | `DATABASE_URL` የለም ወይም የተቆራረጠ — ክፍል 3 ይድገሙ |
+| `database_connected: false` | `database_error_code` ይመልከቱ። `database_dns_failed` = host/project DNS አይፈታም፣ `database_auth_failed` = existing URI/password አይቀበልም፣ `database_connect_timeout`/`database_network_failed` = network/pooler unavailable፣ `database_schema_migration_failed` = idempotent DDL failed፣ `database_schema_unready` = required tables/columns የሉም። Render Shell ላይ sanitized diagnosis ያሂዱ፤ secret URIን አያትሙ። |
 | የመጀመሪያ ጥሪ ቀላስ | Render free tier ከ15 ደቂቃ ስራ በሌለ በኋላ ያንቀላፋል (≈60ሰ ማስነሻ) — ለ24/7 Starter $7/ወር |
 
 ---

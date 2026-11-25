@@ -15,10 +15,15 @@ the feature dataclasses produced by the DSP pipeline.
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import socket
+import ssl
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import asyncpg
 
@@ -31,27 +36,177 @@ class DatabaseSchemaNotReady(RuntimeError):
     """The database answered, but the mandatory SIGMO schema is incomplete."""
 
 
+class DatabaseProbeFailed(RuntimeError):
+    """Credential-safe database failure suitable for logs and health output.
+
+    Driver messages are deliberately discarded because they can contain a
+    hostname, username, or complete DSN. Only a stable diagnostic code and the
+    exception class name survive.
+    """
+
+    def __init__(self, error_code: str, exception_class: str) -> None:
+        self.error_code = error_code
+        self.exception_class = exception_class
+        super().__init__(f"{error_code} ({exception_class})")
+
+
+class DatabaseConnectionUnavailable(DatabaseProbeFailed):
+    """A connection could not be established or recovered."""
+
+
+class DatabaseSchemaMigrationFailed(DatabaseProbeFailed):
+    """The database answered, but the idempotent schema migration failed."""
+
+
+def _exception_chain(exc: BaseException) -> list[BaseException]:
+    """Return a bounded cause/context chain without rendering messages."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(chain) < 8:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    return chain
+
+
+def classify_database_exception(exc: BaseException) -> str:
+    """Map driver/network exceptions to stable, secret-free health codes."""
+    chain = _exception_chain(exc)
+    if any(isinstance(item, socket.gaierror) for item in chain):
+        return "database_dns_failed"
+    if any(isinstance(item, (TimeoutError, asyncio.TimeoutError)) for item in chain):
+        return "database_connect_timeout"
+    if any(isinstance(item, ssl.SSLError) for item in chain):
+        return "database_tls_failed"
+    if any(
+        isinstance(
+            item,
+            (
+                asyncpg.InvalidPasswordError,
+                asyncpg.InvalidAuthorizationSpecificationError,
+            ),
+        )
+        for item in chain
+    ):
+        return "database_auth_failed"
+    if any(isinstance(item, asyncpg.InvalidCatalogNameError) for item in chain):
+        return "database_name_invalid"
+    if any(
+        isinstance(item, (asyncpg.CannotConnectNowError, asyncpg.TooManyConnectionsError))
+        for item in chain
+    ):
+        return "database_capacity_unavailable"
+    if any(isinstance(item, ConnectionRefusedError) for item in chain):
+        return "database_connection_refused"
+    if any(
+        isinstance(
+            item,
+            (
+                asyncpg.PostgresConnectionError,
+                asyncpg.ConnectionDoesNotExistError,
+                ConnectionError,
+                OSError,
+            ),
+        )
+        for item in chain
+    ):
+        return "database_network_failed"
+    if any(isinstance(item, asyncpg.InterfaceError) for item in chain):
+        return "database_pool_unavailable"
+    if any(isinstance(item, asyncpg.PostgresError) for item in chain):
+        return "database_query_failed"
+    return "database_ping_failed"
+
+
+def _dsn_declares_strong_tls(dsn: str) -> bool:
+    """Inspect only the sslmode flag; never log or return any URI component."""
+    try:
+        modes = parse_qs(urlsplit(dsn).query).get("sslmode", [])
+    except (TypeError, ValueError):
+        return False
+    return bool(modes and modes[-1].lower() in {"require", "verify-ca", "verify-full"})
+
+
 class SigmoRepository:
     """Async repository over the external Supabase PostgreSQL database."""
 
-    def __init__(self) -> None:
+    def __init__(self, schema_sql: str | None = None) -> None:
         self._pool: asyncpg.Pool | None = None
+        self._schema_sql = schema_sql
+        self._schema_applied = False
         self._last_logged: dict[str, datetime] = {}
+        self._connect_lock = asyncio.Lock()
+        self._schema_lock = asyncio.Lock()
+        self._retry_after_monotonic = 0.0
+        self._last_connection_failure: DatabaseConnectionUnavailable | None = None
+
+    def _remember_connection_failure(
+        self, exc: BaseException
+    ) -> DatabaseConnectionUnavailable:
+        failure = DatabaseConnectionUnavailable(
+            classify_database_exception(exc), type(exc).__name__
+        )
+        self._last_connection_failure = failure
+        self._retry_after_monotonic = time.monotonic() + DB.reconnect_cooldown_s
+        return failure
+
+    def _discard_pool(self) -> None:
+        """Drop a broken pool synchronously; reconnect is lazy and bounded."""
+        pool, self._pool = self._pool, None
+        self._schema_applied = False
+        if pool is not None:
+            pool.terminate()
 
     async def connect(self) -> None:
-        """Create the connection pool. Fails hard without DATABASE_URL."""
+        """Create or recover the bounded Supabase connection pool.
+
+        TLS is always required. Prepared-statement caching is disabled so the
+        same code remains compatible with an existing Supabase transaction
+        pooler URI as well as the documented session pooler. A failed attempt
+        is cooled down to prevent a public health poll from creating a tight
+        reconnect loop.
+        """
         dsn = DB.require_dsn()
-        self._pool = await asyncpg.create_pool(
-            dsn=dsn,
-            min_size=DB.min_pool_size,
-            max_size=DB.max_pool_size,
-            command_timeout=30.0,
-        )
+        async with self._connect_lock:
+            if self._pool is not None and not self._pool.is_closing():
+                return
+            now = time.monotonic()
+            if (
+                self._last_connection_failure is not None
+                and now < self._retry_after_monotonic
+            ):
+                raise self._last_connection_failure
+
+            connect_kwargs: dict[str, object] = {
+                "dsn": dsn,
+                "min_size": DB.min_pool_size,
+                "max_size": DB.max_pool_size,
+                "timeout": DB.connect_timeout_s,
+                "command_timeout": DB.command_timeout_s,
+                "statement_cache_size": 0,
+            }
+            # Preserve stronger verify-ca/verify-full settings already present
+            # in the secret URI; otherwise force encrypted transport.
+            if not _dsn_declares_strong_tls(dsn):
+                connect_kwargs["ssl"] = "require"
+            try:
+                pool = await asyncpg.create_pool(**connect_kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                raise self._remember_connection_failure(exc) from None
+
+            self._pool = pool
+            self._schema_applied = False
+            self._last_connection_failure = None
+            self._retry_after_monotonic = 0.0
 
     async def close(self) -> None:
-        if self._pool is not None:
-            await self._pool.close()
-            self._pool = None
+        pool, self._pool = self._pool, None
+        self._schema_applied = False
+        if pool is not None:
+            await pool.close()
 
     def _require_pool(self) -> asyncpg.Pool:
         if self._pool is None:
@@ -61,54 +216,107 @@ class SigmoRepository:
             )
         return self._pool
 
-    async def apply_schema(self, schema_sql: str) -> None:
-        """Apply schema.sql idempotently (deployment bootstrap)."""
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
-            await conn.execute(schema_sql)
+    async def apply_schema(self, schema_sql: str | None = None) -> None:
+        """Apply schema.sql idempotently without exposing driver text."""
+        async with self._schema_lock:
+            if schema_sql is not None:
+                self._schema_sql = schema_sql
+                self._schema_applied = False
+            if self._schema_sql is None:
+                raise RuntimeError("No schema SQL has been configured")
+            if self._schema_applied:
+                return
+            pool = self._require_pool()
+            try:
+                async with pool.acquire() as conn:
+                    await conn.execute(self._schema_sql)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                error_code = classify_database_exception(exc)
+                if error_code in {
+                    "database_connect_timeout",
+                    "database_dns_failed",
+                    "database_tls_failed",
+                    "database_capacity_unavailable",
+                    "database_connection_refused",
+                    "database_network_failed",
+                    "database_pool_unavailable",
+                }:
+                    self._discard_pool()
+                    raise self._remember_connection_failure(exc) from None
+                raise DatabaseSchemaMigrationFailed(
+                    "database_schema_migration_failed", type(exc).__name__
+                ) from None
+            self._schema_applied = True
 
     async def healthcheck(self) -> None:
-        """Perform a real Supabase round trip and verify schema readiness.
+        """Reconnect if needed, then verify real Supabase schema readiness.
 
         A bare ``SELECT 1`` is insufficient: PostgreSQL can be reachable while
         an idempotent startup migration failed, which must not be reported as
-        healthy. This probe therefore verifies the core tables and the new
-        auditable four-signal evidence columns without reading customer rows.
+        healthy. This probe therefore verifies the core tables and strict
+        four-signal evidence columns without reading customer rows.
         """
+        await self.connect()
         pool = self._require_pool()
-        async with pool.acquire() as conn:
-            schema_ready = await conn.fetchval(
-                """
-                SELECT
-                    to_regclass('public.motors') IS NOT NULL
-                    AND to_regclass('public.telemetry_features') IS NOT NULL
-                    AND to_regclass('public.fault_logs') IS NOT NULL
-                    AND EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = 'public'
-                          AND table_name = 'telemetry_features'
-                          AND column_name = 'isolation_novelty'
-                    )
-                    AND EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = 'public'
-                          AND table_name = 'telemetry_features'
-                          AND column_name = 'fault_confirmation'
-                    )
-                    AND EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = 'public'
-                          AND table_name = 'fault_logs'
-                          AND column_name = 'isolation_novelty'
-                    )
-                    AND EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = 'public'
-                          AND table_name = 'fault_logs'
-                          AND column_name = 'four_signal_confirmed'
-                    )
-                """
-            )
+        try:
+            if not self._schema_applied and self._schema_sql is not None:
+                await self.apply_schema()
+            async with pool.acquire() as conn:
+                schema_ready = await conn.fetchval(
+                    """
+                    SELECT
+                        to_regclass('public.motors') IS NOT NULL
+                        AND to_regclass('public.telemetry_features') IS NOT NULL
+                        AND to_regclass('public.fault_logs') IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'public'
+                              AND table_name = 'telemetry_features'
+                              AND column_name = 'isolation_novelty'
+                        )
+                        AND EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'public'
+                              AND table_name = 'telemetry_features'
+                              AND column_name = 'fault_confirmation'
+                        )
+                        AND EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'public'
+                              AND table_name = 'fault_logs'
+                              AND column_name = 'isolation_novelty'
+                        )
+                        AND EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'public'
+                              AND table_name = 'fault_logs'
+                              AND column_name = 'four_signal_confirmed'
+                        )
+                    """
+                )
+        except asyncio.CancelledError:
+            raise
+        except DatabaseProbeFailed:
+            raise
+        except Exception as exc:
+            error_code = classify_database_exception(exc)
+            if error_code in {
+                "database_connect_timeout",
+                "database_dns_failed",
+                "database_tls_failed",
+                "database_capacity_unavailable",
+                "database_connection_refused",
+                "database_network_failed",
+                "database_pool_unavailable",
+            }:
+                self._discard_pool()
+                failure = self._remember_connection_failure(exc)
+            else:
+                failure = DatabaseProbeFailed(error_code, type(exc).__name__)
+            raise failure from None
+
         if schema_ready is not True:
             raise DatabaseSchemaNotReady(
                 "Mandatory SIGMO database tables/columns are missing"

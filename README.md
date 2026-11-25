@@ -47,12 +47,17 @@ absent.
 
 ## Configuration (environment / Secrets)
 
-- `DATABASE_URL` — Supabase PostgreSQL connection string (session
-  pooler, port 5432, `?sslmode=require`). **Without it the service
-  runs in degraded store-and-forward mode** for device/motor identities whose
+- `DATABASE_URL` — connection string from the **existing** SIGMO Supabase
+  project. The shared session pooler on port 5432 is preferred; an existing
+  transaction-pooler URI on port 6543 is also accepted because asyncpg's
+  prepared-statement cache is disabled. TLS is required in code even when the
+  URI omits `sslmode=require`. **Without a working URI the service runs in
+  degraded store-and-forward mode** only for device/motor identities whose
   active registry state was already validated and cached (gating and ML still
   work; new/uncached identities fail closed, while persisted history, RUL, and
-  admin writes require the database).
+  admin writes require the database). The readiness endpoint performs bounded
+  reconnects, reapplies the idempotent schema after recovery, and returns only
+  credential-safe error codes.
 - `SIGMO_API_KEYS` — comma-separated production credentials. Admin/dashboard
   entries use `key:scope`; every physical node must use
   `key:device:DEVICE_ID:MOTOR_ID`. A legacy `key:device` entry is unbound and

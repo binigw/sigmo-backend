@@ -47,7 +47,11 @@ from ..analysis.staging import (
     assessed_health_percent,
 )
 from ..config import DB, DSP
-from ..db.repository import DatabaseSchemaNotReady, SigmoRepository
+from ..db.repository import (
+    DatabaseProbeFailed,
+    DatabaseSchemaNotReady,
+    SigmoRepository,
+)
 from ..dsp.pipeline import ThreePhaseFeatures, analyze_three_phase
 from ..ml.features import extract_window_features
 from ..ml.inference import ModelRuntime
@@ -87,7 +91,7 @@ OFFLINE_BUFFER_MAX_ROWS = 5_000  # ~1 MB of feature rows; bounded by design
 TEMPORAL_CONFIRMATION_MIN_WINDOWS = 5
 MULTI_SIGNAL_MIN_CONFIDENCE = 0.70
 MULTI_SIGNAL_MIN_ZSCORE = 5.0
-DATABASE_HEALTH_TIMEOUT_S = 3.0
+DATABASE_HEALTH_TIMEOUT_S = DB.health_timeout_s
 
 
 @dataclass(frozen=True)
@@ -255,7 +259,8 @@ class IngestionService:
         except Exception as exc:
             logger.error(
                 "ML runtime unavailable (%s); running in degraded mode "
-                "without dominant-fault verdicts.", exc,
+                "without dominant-fault verdicts.",
+                type(exc).__name__,
             )
 
     @property
@@ -265,10 +270,10 @@ class IngestionService:
     async def check_database_health(self) -> DatabaseHealth:
         """Probe Supabase now; never infer readiness from a stale boolean.
 
-        The response exposes only stable error codes—not DSNs, hostnames or
-        driver exception text. Full exceptions remain in server logs for
-        operators. Store-and-forward ingestion remains available during an
-        outage, but the health endpoint reports the outage explicitly.
+        The response and server log expose only stable error codes and the
+        exception class—not DSNs, hostnames, usernames, or driver message text.
+        Store-and-forward ingestion remains available during an outage, but
+        the health endpoint reports the outage explicitly.
         """
         if not DB.dsn:
             self.database_connected = False
@@ -301,13 +306,30 @@ class IngestionService:
                 status="schema_unready",
                 error_code="database_schema_unready",
             )
+        except DatabaseProbeFailed as exc:
+            self.database_connected = False
+            # The repository has already discarded all driver text. These two
+            # fields are stable diagnostics and cannot contain a DSN.
+            logger.error(
+                "Supabase readiness probe failed code=%s exception=%s",
+                exc.error_code,
+                exc.exception_class,
+            )
+            return DatabaseHealth(
+                configured=True,
+                connected=False,
+                status="unreachable",
+                error_code=exc.error_code,
+            )
         except Exception as exc:
             self.database_connected = False
             # Do not interpolate driver messages: some clients include a DSN
             # or host/user detail. Exception class is sufficient for server
-            # diagnostics; the API receives only the stable code below.
+            # diagnostics; the API receives only the stable fallback below.
             logger.error(
-                "Supabase health probe failed (%s)", type(exc).__name__
+                "Supabase readiness probe failed code=database_ping_failed "
+                "exception=%s",
+                type(exc).__name__,
             )
             return DatabaseHealth(
                 configured=True,
@@ -375,7 +397,9 @@ class IngestionService:
             baseline = await self._repo.get_motor_baseline(motor_id)
             self.database_connected = True
         except Exception as exc:  # outage tolerance, Section 9
-            logger.error("Baseline fetch failed for %s: %s", motor_id, exc)
+            logger.error(
+                "Baseline fetch failed for %s (%s)", motor_id, type(exc).__name__
+            )
             self.database_connected = False
             return {}
         self._baseline_cache[motor_id] = baseline
@@ -476,8 +500,9 @@ class IngestionService:
                 )
             )
             logger.error(
-                "Supabase unreachable (%s); row buffered (depth=%d/%d)",
-                exc, len(self._offline_buffer), OFFLINE_BUFFER_MAX_ROWS,
+                "Supabase write unavailable (%s); row buffered (depth=%d/%d)",
+                type(exc).__name__, len(self._offline_buffer),
+                OFFLINE_BUFFER_MAX_ROWS,
             )
             return False, True
 
@@ -764,7 +789,7 @@ class IngestionService:
             logger.error(
                 "Fault episode log failed for motor %s (%s) — ingestion "
                 "continues; the audit row for this episode is lost.",
-                motor_id, exc,
+                motor_id, type(exc).__name__,
             )
 
     async def ingest(self, frame: TelemetryFrame) -> tuple[float, WindowAnalysis | None]:
@@ -835,10 +860,10 @@ class IngestionService:
                 }
             except Exception as exc:
                 logger.error(
-                    "Isolation-Forest gate failed for device=%s motor=%s: %s",
+                    "Isolation-Forest gate failed for device=%s motor=%s (%s)",
                     frame.device_id,
                     frame.motor_id,
-                    exc,
+                    type(exc).__name__,
                 )
                 isolation_evidence = {
                     "evaluated": False,
@@ -1023,7 +1048,9 @@ class IngestionService:
         except Exception as exc:
             db_ok = False
             self.database_connected = False
-            logger.error("Snapshot fetch failed for %s: %s", motor_id, exc)
+            logger.error(
+                "Snapshot fetch failed for %s (%s)", motor_id, type(exc).__name__
+            )
 
         # Unknown motor: no live verdict in RAM and no persisted row (when
         # the database could be queried). 404 — there is nothing honest to
@@ -1109,7 +1136,11 @@ class IngestionService:
                     last_window_at=estimate.last_window_at,
                 )
             except Exception as exc:
-                logger.error("RUL assessment failed for %s: %s", motor_id, exc)
+                logger.error(
+                    "RUL assessment failed for %s (%s)",
+                    motor_id,
+                    type(exc).__name__,
+                )
                 rul_reason = f"RUL read path failed: {exc}"
         else:
             rul_reason = (
@@ -1206,7 +1237,9 @@ class IngestionService:
         try:
             estimate = await assess_rul(self._repo, motor_id)
         except Exception as exc:
-            logger.error("RUL read failed for %s: %s", motor_id, exc)
+            logger.error(
+                "RUL read failed for %s (%s)", motor_id, type(exc).__name__
+            )
         numeric = estimate.rul_days_estimate if (
             estimate is not None and estimate.is_numeric
         ) else None
@@ -1260,7 +1293,7 @@ class IngestionService:
             db_ok = False
             self.database_connected = False
             db_rows, assets, config = {}, {}, {}
-            logger.error("Executive read path failed: %s", exc)
+            logger.error("Executive read path failed (%s)", type(exc).__name__)
 
         # Union of motors seen live or persisted
         motor_ids = set(db_rows) | set(self._live_verdicts)
@@ -1526,7 +1559,7 @@ class IngestionService:
             db_ok = False
             self.database_connected = False
             db_rows = {}
-            logger.error("Motors overview read failed: %s", exc)
+            logger.error("Motors overview read failed (%s)", type(exc).__name__)
 
         motor_ids = set(db_rows) | set(self._live_verdicts)
         entries: list[MotorOverviewEntry] = []
@@ -1707,7 +1740,8 @@ class IngestionService:
         except Exception as exc:
             logger.warning(
                 "Fault-episode reconciliation skipped (overview read "
-                "failed): %s", exc,
+                "failed: %s)",
+                type(exc).__name__,
             )
             return 0
         for entry in overview.motors:
@@ -1815,8 +1849,9 @@ class IngestionService:
                 )
             except Exception as exc:
                 logger.error(
-                    "Fault-episode reconciliation failed for %s: %s",
-                    motor_id, exc,
+                    "Fault-episode reconciliation failed for %s (%s)",
+                    motor_id,
+                    type(exc).__name__,
                 )
         return written
 
@@ -1936,7 +1971,8 @@ class IngestionService:
         except Exception as exc:
             logger.warning(
                 "Alert dismissal store unavailable (fail-soft: every "
-                "derived alert is shown active): %s", exc,
+                "derived alert is shown active; %s)",
+                type(exc).__name__,
             )
         active = [
             a
@@ -2039,7 +2075,9 @@ class IngestionService:
         except Exception as exc:
             db_ok = False
             self.database_connected = False
-            logger.error("Snapshot fetch failed for %s: %s", motor_id, exc)
+            logger.error(
+                "Snapshot fetch failed for %s (%s)", motor_id, type(exc).__name__
+            )
         if live is None and db_row is None:
             raise ValueError(
                 f"No telemetry recorded for motor {motor_id!r} yet — send "
@@ -2052,7 +2090,11 @@ class IngestionService:
             try:
                 asset = await self._repo.get_motor_asset(motor_id)
             except Exception as exc:
-                logger.error("Asset fetch failed for %s: %s", motor_id, exc)
+                logger.error(
+                    "Asset fetch failed for %s (%s)",
+                    motor_id,
+                    type(exc).__name__,
+                )
 
         stage, estimate = await self._stage_and_rul(motor_id, state) \
             if db_ok else (

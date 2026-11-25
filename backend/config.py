@@ -60,6 +60,13 @@ class DatabaseConfig:
     ))
     min_pool_size: int = 1
     max_pool_size: int = 5
+    # Bound connection establishment separately from SQL execution. The
+    # readiness timeout is deliberately longer than one connection attempt so
+    # a health probe can perform a real reconnect after a transient outage.
+    connect_timeout_s: float = 8.0
+    command_timeout_s: float = 30.0
+    health_timeout_s: float = 20.0
+    reconnect_cooldown_s: float = 15.0
     healthy_log_interval_s: int = 1800           # 15-30 min healthy cadence
     anomaly_log_interval_s: int = 60             # 1 min escalated cadence
     retention_days: int = 90                     # healthy telemetry cleanup

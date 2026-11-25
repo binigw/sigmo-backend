@@ -128,7 +128,9 @@ logger = logging.getLogger("sigmo.main")
 
 SCHEMA_PATH = Path(__file__).parent / "db" / "schema.sql"
 
-repository = SigmoRepository()
+# Retain the idempotent migration in memory so a transient startup outage can
+# recover on a later readiness probe without requiring a process restart.
+repository = SigmoRepository(schema_sql=SCHEMA_PATH.read_text(encoding="utf-8"))
 service = IngestionService(repository)
 configure_role_resolver(repository.user_role)
 
@@ -139,6 +141,12 @@ def _request_id(request: Request) -> str:
     return supplied[:128] if supplied else str(uuid.uuid4())
 
 
+def _database_unavailable(operation: str, exc: BaseException) -> HTTPException:
+    """Return a stable 503 without exposing driver/DSN message text."""
+    logger.error("Database %s failed (%s)", operation, type(exc).__name__)
+    return HTTPException(status_code=503, detail="Database unavailable.")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Section 7 hardening: parse API keys from the environment BEFORE the
@@ -146,7 +154,7 @@ async def lifespan(app: FastAPI):
     load_keys(API.api_keys_raw)
     try:
         await repository.connect()
-        await repository.apply_schema(SCHEMA_PATH.read_text(encoding="utf-8"))
+        await repository.apply_schema()
         service.database_connected = True
         logger.info("Connected to Supabase PostgreSQL; schema verified.")
         try:
@@ -159,7 +167,8 @@ async def lifespan(app: FastAPI):
                 )
         except Exception as exc:
             logger.warning(
-                "Fault-episode reconciliation skipped: %s", exc
+                "Fault-episode reconciliation skipped (%s)",
+                type(exc).__name__,
             )
     except Exception as exc:
         # Section 9: never refuse to start because the grid/network is down.
@@ -232,8 +241,14 @@ async def ingest_telemetry(frame: TelemetryFrame, request: Request) -> FrameAck:
     except ValueError:
         raise
     except Exception as exc:
-        logger.exception("Ingestion failure for motor %s", frame.motor_id)
-        raise HTTPException(status_code=500, detail=f"Ingestion error: {exc}") from exc
+        logger.error(
+            "Ingestion failure for motor %s (%s)",
+            frame.motor_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=500, detail="Ingestion failed."
+        ) from None
     return FrameAck(
         accepted=True,
         motor_id=frame.motor_id,
@@ -276,10 +291,10 @@ async def motors_overview() -> MotorsOverviewPayload:
     try:
         return await service.motors_overview()
     except Exception as exc:
-        logger.exception("Motors overview failure")
+        logger.error("Motors overview failure (%s)", type(exc).__name__)
         raise HTTPException(
-            status_code=500, detail=f"Motors overview error: {exc}"
-        ) from exc
+            status_code=500, detail="Motors overview failed."
+        ) from None
 
 
 @app.get("/api/v2/motors/{motor_id}/assessment", response_model=MotorAssessment)
@@ -302,8 +317,12 @@ async def motor_assessment(motor_id: str) -> MotorAssessment:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         raise
     except Exception as exc:
-        logger.exception("Assessment failure for motor %s", motor_id)
-        raise HTTPException(status_code=500, detail=f"Assessment error: {exc}") from exc
+        logger.error(
+            "Assessment failure for motor %s (%s)",
+            motor_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=500, detail="Assessment failed.") from None
 
 
 @app.get("/api/v2/motors/{motor_id}/history", response_model=TrendsPayload)
@@ -332,10 +351,12 @@ async def motor_history(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         raise
     except Exception as exc:
-        logger.exception("History failure for motor %s", motor_id)
-        raise HTTPException(
-            status_code=500, detail=f"History error: {exc}"
-        ) from exc
+        logger.error(
+            "History failure for motor %s (%s)",
+            motor_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=500, detail="History read failed.") from None
 
 
 @app.get("/api/v2/faults", response_model=FaultLogsPayload)
@@ -356,10 +377,8 @@ async def faults(
     try:
         return await service.fault_logs(motor_id, limit)
     except Exception as exc:
-        logger.exception("Fault logs read failure")
-        raise HTTPException(
-            status_code=500, detail=f"Fault logs error: {exc}"
-        ) from exc
+        logger.error("Fault logs read failure (%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Fault logs read failed.") from None
 
 
 @app.get("/api/v2/alerts", response_model=AlertsPayload)
@@ -374,10 +393,8 @@ async def alerts(include_dismissed: bool = False) -> AlertsPayload:
     try:
         return await service.alerts(include_dismissed=include_dismissed)
     except Exception as exc:
-        logger.exception("Alerts derivation failure")
-        raise HTTPException(
-            status_code=500, detail=f"Alerts error: {exc}"
-        ) from exc
+        logger.error("Alerts derivation failure (%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Alerts read failed.") from None
 
 
 @app.delete("/api/v2/alerts/{alert_id}", response_model=AlertDismissalResult)
@@ -393,7 +410,9 @@ async def dismiss_alert(alert_id: str, request: Request) -> AlertDismissalResult
             request_id=_request_id(request),
         )
     except Exception as exc:
-        logger.warning("Alert dismiss failure for %s: %s", alert_id, exc)
+        logger.warning(
+            "Alert dismiss failure for %s (%s)", alert_id, type(exc).__name__
+        )
         raise HTTPException(
             status_code=503,
             detail="Alert management is temporarily unavailable "
@@ -426,7 +445,7 @@ async def dismiss_alerts_bulk(
             request_id=_request_id(request),
         )
     except Exception as exc:
-        logger.warning("Bulk alert dismiss failure: %s", exc)
+        logger.warning("Bulk alert dismiss failure (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=503,
             detail="Alert management is temporarily unavailable "
@@ -453,7 +472,7 @@ async def restore_alerts_bulk(
             request_id=_request_id(request),
         )
     except Exception as exc:
-        logger.warning("Alert restore failure: %s", exc)
+        logger.warning("Alert restore failure (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=503,
             detail="Alert management is temporarily unavailable "
@@ -491,10 +510,14 @@ async def ai_explain(request: AIExplainRequest) -> AIExplainResponse:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         raise
     except Exception as exc:
-        logger.exception("AI explain context failure for motor %s", motor_id)
+        logger.error(
+            "AI explain context failure for motor %s (%s)",
+            motor_id,
+            type(exc).__name__,
+        )
         raise HTTPException(
-            status_code=500, detail=f"AI explain context error: {exc}"
-        ) from exc
+            status_code=500, detail="AI explanation context failed."
+        ) from None
 
     asset: dict | None = None
     try:
@@ -602,11 +625,17 @@ async def ai_explain(request: AIExplainRequest) -> AIExplainResponse:
     started = _time.monotonic()
     try:
         result = await ai_client.generate_explanation(context)
-    except AIProviderNotConfigured as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AIProviderNotConfigured:
+        raise HTTPException(
+            status_code=503, detail="AI provider is not configured."
+        ) from None
     except AIExplanationError as exc:
-        logger.warning("AI explanation failed for %s: %s", motor_id, exc)
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        logger.warning(
+            "AI explanation failed for %s (%s)", motor_id, type(exc).__name__
+        )
+        raise HTTPException(
+            status_code=502, detail="AI explanation provider failed."
+        ) from None
     elapsed_ms = int((_time.monotonic() - started) * 1000)
 
     return AIExplainResponse(
@@ -642,10 +671,10 @@ async def executive_view() -> ExecutiveViewPayload:
     except ValueError:
         raise
     except Exception as exc:
-        logger.exception("Executive view failure")
+        logger.error("Executive view failure (%s)", type(exc).__name__)
         raise HTTPException(
-            status_code=500, detail=f"Executive view error: {exc}"
-        ) from exc
+            status_code=500, detail="Executive view failed."
+        ) from None
 
 
 @app.get(
@@ -663,10 +692,14 @@ async def technician_view(motor_id: str) -> TechnicianViewPayload:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         raise
     except Exception as exc:
-        logger.exception("Technician view failure for motor %s", motor_id)
+        logger.error(
+            "Technician view failure for motor %s (%s)",
+            motor_id,
+            type(exc).__name__,
+        )
         raise HTTPException(
-            status_code=500, detail=f"Technician view error: {exc}"
-        ) from exc
+            status_code=500, detail="Technician view failed."
+        ) from None
 
 
 @app.put("/api/v2/admin/motor-assets/{motor_id}")
@@ -683,9 +716,7 @@ async def register_motor_asset(
     except ValueError:
         raise
     except Exception as exc:
-        raise HTTPException(
-            status_code=503, detail=f"Database unavailable: {exc}"
-        ) from exc
+        raise _database_unavailable("motor asset upsert", exc) from None
     return {"motor_id": motor_id, "status": "registered"}
 
 
@@ -695,9 +726,7 @@ async def list_motor_assets() -> list[dict]:
     try:
         return await repository.list_motor_assets()
     except Exception as exc:
-        raise HTTPException(
-            status_code=503, detail=f"Database unavailable: {exc}"
-        ) from exc
+        raise _database_unavailable("motor asset list", exc) from None
 
 
 @app.delete("/api/v2/admin/motor-assets/{motor_id}")
@@ -713,9 +742,7 @@ async def delete_motor_asset(motor_id: str) -> dict[str, str]:
     except ValueError:
         raise
     except Exception as exc:
-        raise HTTPException(
-            status_code=503, detail=f"Database unavailable: {exc}"
-        ) from exc
+        raise _database_unavailable("motor asset delete", exc) from None
     if outcome == "has_history":
         raise HTTPException(
             status_code=409,
@@ -737,9 +764,7 @@ async def get_plant_config() -> dict[str, dict]:
     try:
         return await repository.get_plant_config()
     except Exception as exc:
-        raise HTTPException(
-            status_code=503, detail=f"Database unavailable: {exc}"
-        ) from exc
+        raise _database_unavailable("plant config read", exc) from None
 
 
 @app.put("/api/v2/admin/plant-config/{key}")
@@ -754,9 +779,7 @@ async def set_plant_config(
             key, entry.value, entry.unit, entry.description
         )
     except Exception as exc:
-        raise HTTPException(
-            status_code=503, detail=f"Database unavailable: {exc}"
-        ) from exc
+        raise _database_unavailable("plant config write", exc) from None
     return {"key": key, "status": "configured", "value": str(entry.value)}
 
 
@@ -767,7 +790,7 @@ async def retention_cleanup() -> dict[str, int]:
     try:
         removed = await repository.run_retention_cleanup()
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Database unavailable: {exc}") from exc
+        raise _database_unavailable("retention cleanup", exc) from None
     return {"rows_removed": removed}
 
 
@@ -816,8 +839,8 @@ async def invite_technician(
             detail={"code": exc.code, "message": str(exc)},
         ) from exc
     except Exception as exc:
-        logger.exception("Invitation failure")
+        logger.error("Invitation failure (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=500,
-            detail={"code": "internal_error", "message": f"Invitation error: {exc}"},
-        ) from exc
+            detail={"code": "internal_error", "message": "Invitation failed."},
+        ) from None

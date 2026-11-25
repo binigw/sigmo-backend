@@ -306,7 +306,11 @@ async def _validate_user(request: Request, allowed_roles: frozenset[str]) -> Res
     try:
         role = await _ROLE_RESOLVER(user_id)
     except Exception as exc:
-        logger.error("DB role lookup failed for validated user %s: %s", user_id, exc)
+        logger.error(
+            "DB role lookup failed for validated user %s (%s)",
+            user_id,
+            type(exc).__name__,
+        )
         return _error(503, "role_validation_unavailable", "Role validation is unavailable.")
 
     role = str(role or "").strip().lower()

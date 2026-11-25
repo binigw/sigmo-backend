@@ -166,11 +166,12 @@ async def send_invite(email: str) -> dict:
                 json={"email": email},
             )
     except httpx.HTTPError as exc:
+        logger.error("Supabase invite request failed (%s)", type(exc).__name__)
         raise InviteError(
-            f"Supabase invite request failed: {exc}",
+            "Supabase invite request failed.",
             status=502,
             code="supabase_unreachable",
-        ) from exc
+        ) from None
     if resp.status_code == 200:
         data = resp.json()
         return data if isinstance(data, dict) else {}
@@ -183,7 +184,9 @@ async def send_invite(email: str) -> dict:
             "Supabase email rate limit reached (free tier: 2 per hour) — "
             "try again later."
         )
-    logger.error("Supabase invite failed %s: %s", resp.status_code, body)
+    # Do not log provider response text; upstream diagnostics can contain
+    # identity or request metadata. The status code is sufficient here.
+    logger.error("Supabase invite failed with HTTP %s", resp.status_code)
     raise InviteError(
         f"Supabase invite failed (HTTP {resp.status_code}).",
         status=502,
