@@ -264,6 +264,7 @@ async def health() -> HealthResponse:
     database = await service.check_database_health()
     return HealthResponse(
         service="sigmo-v2-backend",
+        release_marker="supabase-recovery-v1",
         database_configured=database.configured,
         database_connected=database.connected,
         database_status=database.status,  # type: ignore[arg-type]

@@ -126,6 +126,7 @@ class HealthResponse(BaseModel):
     """Liveness/readiness from a real, credential-safe database probe."""
 
     service: str
+    release_marker: Literal["supabase-recovery-v1"] = "supabase-recovery-v1"
     database_configured: bool
     database_connected: bool
     database_status: Literal[

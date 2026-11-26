@@ -230,6 +230,31 @@ async def test_database_health_reports_real_probe_success_and_failure(
 
 
 @pytest.mark.asyncio
+async def test_health_endpoint_exposes_recovery_release_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = AsyncMock(
+        return_value=DatabaseHealth(
+            configured=True,
+            connected=True,
+            status="connected",
+            error_code=None,
+        )
+    )
+    monkeypatch.setattr(sigmo_main.service, "check_database_health", probe)
+
+    transport = httpx.ASGITransport(app=sigmo_main.app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://sigmo-regression"
+    ) as client:
+        response = await client.get("/api/v2/health")
+
+    assert response.status_code == 200
+    assert response.json()["release_marker"] == "supabase-recovery-v1"
+    probe.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_database_health_reports_unconfigured_without_probing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
