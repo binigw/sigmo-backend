@@ -250,7 +250,7 @@ async def test_health_endpoint_exposes_recovery_release_marker(
         response = await client.get("/api/v2/health")
 
     assert response.status_code == 200
-    assert response.json()["release_marker"] == "supabase-recovery-v1"
+    assert response.json()["release_marker"] == "admin-key-alignment-v1"
     probe.assert_awaited_once()
 
 
