@@ -58,11 +58,15 @@ absent.
   admin writes require the database). The readiness endpoint performs bounded
   reconnects, reapplies the idempotent schema after recovery, and returns only
   credential-safe error codes.
-- `SIGMO_API_KEYS` — comma-separated production credentials. Admin/dashboard
-  entries use `key:scope`; every physical node must use
+- `SIGMO_API_KEYS` — comma-separated production credentials. Legacy Admin and
+  dashboard entries use `key:scope`; every physical node must use
   `key:device:DEVICE_ID:MOTOR_ID`. A legacy `key:device` entry is unbound and
   telemetry is rejected fail-closed. Real values belong only in the deployment
   secret store and are never shown in documentation.
+- `SIGMO_ADMIN_API_KEY` — optional additive, server-only raw Admin credential.
+  On Render it is loaded alongside (not instead of) `SIGMO_API_KEYS`; Vercel
+  Production must hold the same raw credential. Do not add `:admin`, commas,
+  surrounding quotes, or the variable name to the value.
 - `CORS_ALLOW_ORIGINS` — optional comma-separated origin allowlist.
 
 See `DEPLOYMENT.md` for the full commissioning guide.

@@ -97,11 +97,16 @@ class APIConfig:
         if o.strip()
     ))
     # API keys (Sections 7/15 hardening): comma-separated credentials from
-    # SIGMO_API_KEYS. Admin/dashboard use ``key:scope``; a physical node uses
-    # ``key:device:DEVICE_ID:MOTOR_ID``. Parsed by backend.api.auth.load_keys
-    # at startup; raw values never leave this field.
+    # SIGMO_API_KEYS. Dashboard uses ``key:dashboard``; a physical node uses
+    # ``key:device:DEVICE_ID:MOTOR_ID``. Existing ``key:admin`` entries remain
+    # supported. The dedicated server-only SIGMO_ADMIN_API_KEY is additive so
+    # an Admin credential can rotate without reading/replacing the device-key
+    # bundle. Both values are parsed and immediately hashed by auth.load_keys.
     api_keys_raw: str = field(default_factory=lambda: (
         os.environ.get("SIGMO_API_KEYS", "")
+    ))
+    admin_api_key: str = field(default_factory=lambda: (
+        os.environ.get("SIGMO_ADMIN_API_KEY", "")
     ))
     cors_allow_methods: tuple[str, ...] = ("GET", "POST", "PUT", "OPTIONS")
     cors_allow_headers: tuple[str, ...] = ("*",)

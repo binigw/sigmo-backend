@@ -151,7 +151,10 @@ def _database_unavailable(operation: str, exc: BaseException) -> HTTPException:
 async def lifespan(app: FastAPI):
     # Section 7 hardening: parse API keys from the environment BEFORE the
     # service accepts traffic (fail-closed when unset — see auth module).
-    load_keys(API.api_keys_raw)
+    load_keys(
+        API.api_keys_raw,
+        dedicated_admin_key=API.admin_api_key,
+    )
     try:
         await repository.connect()
         await repository.apply_schema()
@@ -264,7 +267,7 @@ async def health() -> HealthResponse:
     database = await service.check_database_health()
     return HealthResponse(
         service="sigmo-v2-backend",
-        release_marker="supabase-recovery-v1",
+        release_marker="admin-key-alignment-v1",
         database_configured=database.configured,
         database_connected=database.connected,
         database_status=database.status,  # type: ignore[arg-type]

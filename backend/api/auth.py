@@ -143,19 +143,24 @@ def _config_error(index: int, reason: str) -> ValueError:
     return ValueError(f"SIGMO_API_KEYS entry #{index} invalid: {reason}")
 
 
-def load_keys(raw: str) -> int:
+def load_keys(raw: str, *, dedicated_admin_key: str = "") -> int:
     """Parse machine credentials into the in-process digest store.
 
-    Supported entries are comma-separated and intentionally strict:
+    Supported ``SIGMO_API_KEYS`` entries are comma-separated and strict:
 
     * ``key:admin`` or ``key:dashboard``
     * ``key:device:DEVICE_ID:MOTOR_ID`` (production physical node)
     * ``key:device`` (legacy/unbound; parses, but telemetry is rejected)
 
+    ``dedicated_admin_key`` is the raw ``SIGMO_ADMIN_API_KEY`` value. It is
+    additive to the scoped bundle, allowing Admin-key rotation without
+    replacing hidden device credentials. It must contain only the raw key —
+    never the Render-style ``:admin`` suffix.
+
     Parsing is transactional: malformed replacement config leaves the last
-    known-good store untouched. The empty string clears the store so every
+    known-good store untouched. Empty configuration clears the store so every
     API-key-protected route fails closed with 503. Device and motor identifiers
-    are operational identities, not credentials; the raw key itself is hashed
+    are operational identities, not credentials; raw keys are hashed
     immediately and never retained.
     """
     parsed: dict[bytes, MachinePrincipal] = {}
@@ -204,6 +209,29 @@ def load_keys(raw: str) -> int:
             device_id=device_id,
             motor_id=motor_id,
         )
+
+    admin_key = (dedicated_admin_key or "").strip()
+    if admin_key:
+        if any(delimiter in admin_key for delimiter in (":", ",")):
+            raise ValueError(
+                "SIGMO_ADMIN_API_KEY invalid: expected the raw credential "
+                "without a scope suffix or list delimiter"
+            )
+        if admin_key.startswith(("\"", "'")) or admin_key.endswith(("\"", "'")):
+            raise ValueError(
+                "SIGMO_ADMIN_API_KEY invalid: surrounding quotes are not permitted"
+            )
+        admin_digest = _digest(admin_key)
+        existing = parsed.get(admin_digest)
+        if existing is None:
+            parsed[admin_digest] = MachinePrincipal(scope="admin")
+        elif existing.scope != "admin":
+            raise ValueError(
+                "SIGMO_ADMIN_API_KEY invalid: credential conflicts with a "
+                "non-admin SIGMO_API_KEYS entry"
+            )
+        # An identical existing Admin entry is accepted as one principal. This
+        # makes migration to the dedicated variable safe and idempotent.
 
     _KEY_PRINCIPALS.clear()
     _KEY_PRINCIPALS.update(parsed)

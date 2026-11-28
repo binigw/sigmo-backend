@@ -30,9 +30,11 @@ Admin browser ──► Vercel server proxy ──(server Admin key + caller Bea
 
 `dashboard` scope ያለው legacy compatibility value human authorization አይሰጥም። Protected human routes valid Supabase Bearer እና `public.user_roles` DB role ይጠይቃሉ።
 
-Production API credentials Render secret store ውስጥ `SIGMO_API_KEYS` environment variable ብቻ ይኖራሉ። `admin` እና `dashboard` entry `key:scope` format ይጠቀማሉ፤ physical node ግን `key:device:DEVICE_ID:MOTOR_ID` ብሎ ከአንድ device እና ከአንድ motor ጋር server-side መታሰር አለበት። `key:device` ብቻ የሆነ legacy/unbound entry startupን አያቆምም፣ ግን telemetry ሁሉ በ`device_binding_required` 403 fail-closed ይደረጋል። Documentation፣ source፣ build log፣ screenshot ወይም chat ውስጥ real credential ፈጽሞ አይገባም።
+Production API credentials Render secret store ውስጥ ብቻ ይኖራሉ። `SIGMO_API_KEYS` የ device/dashboard እና legacy Admin bundle ነው፤ `admin` እና `dashboard` entry `key:scope` format ይጠቀማሉ፣ physical node ግን `key:device:DEVICE_ID:MOTOR_ID` ብሎ ከአንድ device እና ከአንድ motor ጋር server-side መታሰር አለበት። `key:device` ብቻ የሆነ legacy/unbound entry startupን አያቆምም፣ ግን telemetry ሁሉ በ`device_binding_required` 403 fail-closed ይደረጋል።
 
-> **የ Render value ጥንቃቄ:** `SIGMO_API_KEYS=` የሚለውን በvalue ውስጥ አይጨምሩ፣ valueን በquote አይክበቡ፣ semicolon አይጠቀሙ። Malformed entry application startupን fail-closed ያደርጋል፤ log ውስጥ entry number ብቻ ይታያል እንጂ raw credential አይታተምም።
+Render ላይ ያለው dedicated server-only `SIGMO_ADMIN_API_KEY` additive ነው፤ የተደበቀውን `SIGMO_API_KEYS` bundle ሳይነካ Admin credential ለማዞር ያስችላል። Render `SIGMO_ADMIN_API_KEY` እና Vercel Production `SIGMO_ADMIN_API_KEY` **ተመሳሳይ raw credential** መያዝ አለባቸው፤ `:admin` suffix፣ comma፣ quotes ወይም variable name በvalue ውስጥ አይገባም። Documentation፣ source፣ build log፣ screenshot ወይም chat ውስጥ real credential ፈጽሞ አይገባም።
+
+> **የ Render value ጥንቃቄ:** `SIGMO_API_KEYS=` ወይም `SIGMO_ADMIN_API_KEY=` የሚለውን በvalue ውስጥ አይጨምሩ፣ valueን በquote አይክበቡ፣ semicolon አይጠቀሙ። Malformed entry application startupን fail-closed ያደርጋል፤ diagnostics raw credentialን አያትሙም። Rotation ላይ መጀመሪያ Render dedicated variableን ያስቀምጡ እና direct acceptance ያረጋግጡ፤ ከዚያ Vercel Production variableን ያዘምኑ። Existing `SIGMO_API_KEYS` entries successful overlap verification እስኪጠናቀቅ አይወገዱ።
 
 **ESP32:** Active firmware `X-API-Key` headerን ከuntracked `sigmo_secrets.h` የተጫነውን real `DEVICE_API_KEY` variable በመጠቀም ይልካል። Source ውስጥ literal value ማስገባት የተከለከለ ነው።
 
@@ -82,7 +84,7 @@ RUL አይሰላም፣ asset registry አይሰራም (degraded mode)።
 | ምልክት | ምክንያት / መፍትሔ |
 |---|---|
 | Deploy failed + `Application startup failed` | failed deploy ውስጥ **የመጀመሪያውን traceback/error** ይክፈቱ። `Invalid SIGMO_API_KEYS entry #…` ከሆነ Admin/Dashboard `key:scope` ወይም device `key:device:DEVICE_ID:MOTOR_ID` exact format ያስተካክሉ። Public health 200 መመለሱ የቀድሞው release ጤናማ መሆኑን ብቻ ሊያሳይ ይችላል፤ failed release እንደተሳካ ማስረጃ አይደለም። |
-| ሁሉም ጥሪ 503 | `SIGMO_API_KEYS` አልተሰበሰበም — Render Environment ያስተካክሉ |
+| API-key-protected ጥሪ 503 | `SIGMO_API_KEYS` እና dedicated `SIGMO_ADMIN_API_KEY` ለሚፈለገው scope አልተዋቀሩም — Render Environment ያስተካክሉ |
 | 401 | ቁልፍ የለም ወይም የተሳሳተ — `X-API-Key` header ያረጋግጡ |
 | 403 | ትክክለኛ ቁልፍ ግን የተሳሳተ scope — ለምሳሌ dashboard key በ telemetry POST ላይ |
 | telemetry POST 422 "not registered" | ሞተሩ በ Asset registry አልተመዘገበም — መጀመሪያ `PUT /api/v2/admin/motor-assets/{motor_id}` ቁምሉ፣ ከዚያ ESP32 እንደገና ይላክ (በኋላ በራሱ ይቀጥላል) |
